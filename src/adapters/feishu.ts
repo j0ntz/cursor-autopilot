@@ -9,7 +9,8 @@ interface FeishuConfig {
   domain?: string; // 可选，默认为飞书
 }
 
-export default function Feishu(cfg: FeishuConfig): Adapter {
+export default function Feishu(cfg: Record<string, unknown>): Adapter {
+  const typedCfg = cfg as unknown as FeishuConfig;
   let replyHandler: (r: string) => void = () => {};
   let client: Lark.Client;
   let wsClient: Lark.WSClient;
@@ -19,18 +20,18 @@ export default function Feishu(cfg: FeishuConfig): Adapter {
   // 初始化飞书客户端
   const initializeClient = () => {
     client = new Lark.Client({
-      appId: cfg.appId,
-      appSecret: cfg.appSecret,
+      appId: typedCfg.appId,
+      appSecret: typedCfg.appSecret,
       appType: Lark.AppType.SelfBuild,
-      domain: cfg.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
+      domain: typedCfg.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
       loggerLevel: Lark.LoggerLevel.info,
     });
 
     // 创建WebSocket客户端用于长连接
     wsClient = new Lark.WSClient({
-      appId: cfg.appId,
-      appSecret: cfg.appSecret,
-      domain: cfg.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
+      appId: typedCfg.appId,
+      appSecret: typedCfg.appSecret,
+      domain: typedCfg.domain === 'lark' ? Lark.Domain.Lark : Lark.Domain.Feishu,
       loggerLevel: Lark.LoggerLevel.info,
     });
 
@@ -40,7 +41,7 @@ export default function Feishu(cfg: FeishuConfig): Adapter {
   // 启动WebSocket长连接
   const startWebSocketConnection = () => {
     const eventDispatcher = new Lark.EventDispatcher({
-      encryptKey: cfg.encryptKey,
+      encryptKey: typedCfg.encryptKey,
     }).register({
       // 监听接收消息事件
       'im.message.receive_v1': async (data) => {
@@ -186,69 +187,16 @@ export default function Feishu(cfg: FeishuConfig): Adapter {
   startWebSocketConnection();
 
   return {
-    send: async (s: any) => {
-      try {
-        if (typeof s === 'string') {
-          await sendMessage(s);
-        } else {
-          // 发送格式化的消息卡片
-          const cardContent = {
-            config: {
-              wide_screen_mode: true,
-            },
-            elements: [
-              {
-                tag: 'div',
-                text: {
-                  content: `📝 **摘要**\n${s.summary}`,
-                  tag: 'lark_md',
-                },
-              },
-              {
-                tag: 'hr',
-              },
-              {
-                tag: 'div',
-                text: {
-                  content: `➡️ **项目进度**\n${s.current_status}`,
-                  tag: 'lark_md',
-                },
-              },
-              {
-                tag: 'div',
-                text: {
-                  content: '\n回复：1=继续 或者回复任何指令 ',
-                  tag: 'plain_text',
-                },
-              },
-            ],
-            header: {
-              template: 'blue',
-              title: {
-                content: '任务进度更新',
-                tag: 'plain_text',
-              },
-            },
-          };
-
-          await sendCardMessage(cardContent);
-        }
-      } catch (error) {
-        console.error('发送消息失败:', error);
-      }
-    },
-    
     onReply: (h: (r: string) => void) => {
       replyHandler = h;
     },
-    
+
     dispose: () => {
       try {
-        // WebSocket客户端会自动处理连接关闭
-        console.log('飞书WebSocket连接已关闭');
-      } catch (error) {
-        console.error('关闭飞书连接时发生错误:', error);
+        console.log('[Feishu] WebSocket connection closed');
+      } catch (err: unknown) {
+        console.error('[Feishu] Error closing connection:', err);
       }
-    }
+    },
   };
 } 

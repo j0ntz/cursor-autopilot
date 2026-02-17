@@ -1,9 +1,8 @@
 import * as vscode from 'vscode';
 import { exec } from 'child_process';
-import { load } from './core/store';
-import { sub } from './core/dispatcher';
-import { watch } from './core/watcher';
-import { adapterMap, Adapter } from './adapters';
+import { load, ensureRoutingEntry } from './core/store';
+import { adapterMap } from './adapters';
+import type { Adapter } from './adapters';
 import { sendToChat } from './core/inject';
 
 const OPEN_COMMANDS   = ['composer.startComposerPrompt'];
@@ -13,132 +12,149 @@ const SEND_KEYBIND    = 'cursor.sendKeyBinding';
 
 export function activate(ctx: vscode.ExtensionContext) {
   console.log('[Autopilot] Extension activation started');
-  
+
   try {
-    // Register the cursorInject.send command with robust injection logic
+    // ── Commands ──────────────────────────────────────────────────
+
     const cursorInjectDisposable = vscode.commands.registerCommand('cursorInject.send', async (text?: string) => {
       console.log('[cursorInject] Command executed with text:', text);
-      
-      // If no text provided, prompt user for input
-      if (!text) {
+
+      if (text == null || text.trim() === '') {
         text = await vscode.window.showInputBox({
           prompt: 'Enter text to inject into Cursor Chat',
           placeHolder: 'Type your message here...'
         });
       }
-      
-      // If user cancelled or provided empty text, return
-      if (!text || text.trim() === '') {
+
+      if (text == null || text.trim() === '') {
         console.log('[cursorInject] No text provided, cancelling...');
         return;
       }
-      
+
       await injectTextToChat(text);
     });
     ctx.subscriptions.push(cursorInjectDisposable);
-    console.log('[Autopilot] cursorInject.send command registered successfully');
+    console.log('[Autopilot] cursorInject.send command registered');
 
-    // Register a test command for easier testing
     const testDisposable = vscode.commands.registerCommand('autopilot.test', async () => {
-      const testMessage = `Test message from Autopilot ${new Date().toLocaleTimeString()} 🚀`;
+      const testMessage = `Test message from Autopilot ${new Date().toLocaleTimeString()}`;
       vscode.window.showInformationMessage(`Testing injection: ${testMessage}`);
       await injectTextToChat(testMessage);
     });
     ctx.subscriptions.push(testDisposable);
-    console.log('[Autopilot] autopilot.test command registered successfully');
+    console.log('[Autopilot] autopilot.test command registered');
 
-    // Load configuration (this will auto-create .autopilot.json if it doesn't exist)
+    // ── Load config & initialize adapters ─────────────────────────
+
     const store = load();
-    console.log('[Autopilot] Configuration loaded:', JSON.stringify(store, null, 2));
-    
+    console.log('[Autopilot] Configuration loaded, enabled:', store.enabled);
+
     const actives: Adapter[] = [];
 
-    // Check if user needs to configure adapters
     const needsConfiguration = store.adapters.some((name: string) => {
-      const config = store[name];
       if (name === 'telegram') {
-        return !config?.token || config.token === 'YOUR_BOT_TOKEN_HERE';
+        return store.telegram.token === '' || store.telegram.chatId === '';
       }
       if (name === 'email') {
-        return !config?.user || config.user === 'your-email@gmail.com';
+        return store.email.user === '';
       }
       if (name === 'feishu') {
-        return !config?.appId || config.appId === 'cli_xxxxxxxxxxxxxxxxx';
+        return store.feishu.appId === '';
       }
       return false;
     });
 
     if (needsConfiguration) {
       vscode.window.showWarningMessage(
-        'Cursor Autopilot: Please configure your adapters in .autopilot.json to start receiving notifications.',
-        'Open Config'
-      ).then(selection => {
-        if (selection === 'Open Config') {
-          const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-          if (workspaceFolder) {
-            const configPath = workspaceFolder.uri.fsPath + '/.autopilot.json';
-            vscode.workspace.openTextDocument(configPath).then(doc => {
-              vscode.window.showTextDocument(doc);
-            });
-          }
+        'Cursor Autopilot: Please configure your adapters in Settings (search "autopilot").',
+        'Open Settings'
+      ).then((selection) => {
+        if (selection === 'Open Settings') {
+          vscode.commands.executeCommand(
+            'workbench.action.openSettings',
+            'autopilot'
+          );
         }
       });
     }
 
+    // Initialize adapters for inbound message handling.
+    // Outbound (summaries) is now handled directly by the agent via curl.
     store.adapters.forEach((name: string) => {
       const factory = adapterMap[name];
-      if (!factory) return vscode.window.showWarningMessage(`Unknown adapter: ${name}`);
-      try { 
-        const adapter = factory(store[name]||{});
-        actives.push(adapter);
-        console.log(`[Autopilot] Adapter ${name} initialized successfully`);
+      if (factory == null) {
+        vscode.window.showWarningMessage(`Unknown adapter: ${name}`);
+        return;
       }
-      catch(err){ 
+      try {
+        const adapterConfig = (store[name] ?? {}) as Record<string, unknown>;
+        const adapter = factory(adapterConfig);
+        actives.push(adapter);
+        console.log(`[Autopilot] Adapter ${name} initialized (inbound polling)`);
+      } catch (err: unknown) {
         console.error(`[Autopilot] Adapter ${name} init failed:`, err);
-        vscode.window.showErrorMessage(`Adapter ${name} init failed: ${err}`); 
+        vscode.window.showErrorMessage(`Adapter ${name} init failed: ${err}`);
       }
     });
 
+    // Wire inbound replies to Cursor chat injection
     actives.forEach(a => a.onReply(r => {
-      const resp = r.trim()==='1' ? 'Continue ✅' : r.trim()==='2' ? 'Stop ❌' : r;
+      const resp = r.trim() === '1' ? 'Continue' : r.trim() === '2' ? 'Stop' : r;
       sendToChat(resp);
     }));
 
-    sub('summary', s => {
-      if (!load().enabled) return;
-      console.log('[Autopilot] Processing summary:', s);
-      actives.forEach(a => a.send(s).catch(e=>console.error('[Autopilot] Send failed:',e)));
+    // ── React to settings changes ─────────────────────────────────
+
+    const configListener = vscode.workspace.onDidChangeConfiguration(e => {
+      if (e.affectsConfiguration('autopilot')) {
+        console.log('[Autopilot] Settings changed, updating routing.json...');
+        ensureRoutingEntry();
+      }
+    });
+    ctx.subscriptions.push(configListener);
+
+    // React to workspace folder changes (multi-root add/remove)
+    const folderListener = vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      console.log('[Autopilot] Workspace folders changed, updating routing.json...');
+      ensureRoutingEntry();
+    });
+    ctx.subscriptions.push(folderListener);
+
+    // ── Dispose adapters on deactivation ──────────────────────────
+
+    ctx.subscriptions.push({
+      dispose: () => {
+        actives.forEach(a => {
+          if (a.dispose != null) {
+            a.dispose();
+          }
+        });
+      }
     });
 
-    const w = watch(); 
-    if (w) {
-      ctx.subscriptions.push(w);
-      console.log('[Autopilot] File watcher initialized');
-    } else {
-      console.log('[Autopilot] File watcher not initialized - no workspace folder');
-    }
-    
-    // Show status message
-    const statusMessage = needsConfiguration 
-      ? `Autopilot ${store.enabled?'ON':'OFF'} | adapters: ${store.adapters.join(',')} | ⚠️ Configuration needed`
-      : `Autopilot ${store.enabled?'ON':'OFF'} | adapters: ${store.adapters.join(',')} | ✅ Ready`;
-    
+    // ── Status ────────────────────────────────────────────────────
+
+    const statusMessage = needsConfiguration
+      ? `Autopilot ${store.enabled ? 'ON' : 'OFF'} | adapters: ${store.adapters.join(',')} | Configuration needed`
+      : `Autopilot ${store.enabled ? 'ON' : 'OFF'} | adapters: ${store.adapters.join(',')} | Ready`;
+
     vscode.window.showInformationMessage(statusMessage);
-    console.log('[Autopilot] Extension activation completed successfully');
-    
-  } catch (error) {
+    console.log('[Autopilot] Extension activation completed');
+
+  } catch (error: unknown) {
     console.error('[Autopilot] Extension activation failed:', error);
     vscode.window.showErrorMessage(`Cursor Autopilot activation failed: ${error}`);
   }
 }
 
+// ── Chat injection ─────────────────────────────────────────────────
+
 async function injectTextToChat(text: string) {
   console.log('[cursorInject] Injecting text:', text);
-  
+
   const cmds = await vscode.commands.getCommands(true);
-  
-  // 1️⃣ Open composer
-  console.log('[cursorInject] Opening composer...');
+
+  // Open composer
   for (const id of OPEN_COMMANDS) {
     if (cmds.includes(id)) {
       await vscode.commands.executeCommand(id);
@@ -148,8 +164,7 @@ async function injectTextToChat(text: string) {
   }
   await delay(300);
 
-  // 2️⃣ Focus composer
-  console.log('[cursorInject] Focusing composer...');
+  // Focus composer
   for (const id of FOCUS_COMMANDS) {
     if (cmds.includes(id)) {
       await vscode.commands.executeCommand(id);
@@ -159,20 +174,18 @@ async function injectTextToChat(text: string) {
   }
   await delay(200);
 
-  // 3️⃣ Paste text
-  console.log('[cursorInject] Pasting text...');
+  // Paste text via clipboard
   await vscode.env.clipboard.writeText(text);
   if (cmds.includes(SEND_KEYBIND)) {
-    await vscode.commands.executeCommand(SEND_KEYBIND, { 
-      text: process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v' 
+    await vscode.commands.executeCommand(SEND_KEYBIND, {
+      text: process.platform === 'darwin' ? 'cmd+v' : 'ctrl+v'
     });
   } else {
     await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
   }
   await delay(100);
 
-  // 4️⃣ Submit prompt — try in‑IDE routes first
-  console.log('[cursorInject] Submitting...');
+  // Submit prompt
   let submitted = false;
   for (const id of SUBMIT_COMMANDS) {
     if (cmds.includes(id)) {
@@ -192,7 +205,7 @@ async function injectTextToChat(text: string) {
   }
 
   if (!submitted) {
-    console.log('[cursorInject] Fallback → OS‑level Cmd/Ctrl+Enter');
+    console.log('[cursorInject] Fallback: OS-level Cmd/Ctrl+Enter');
     await osLevelSend();
   }
 }
@@ -203,33 +216,26 @@ function delay(ms: number) {
 
 async function osLevelSend() {
   console.log('[cursorInject] Using OS-level fallback...');
-  
+
   if (process.platform === 'darwin') {
-    // First, bring Cursor to front
     await execPromise(`osascript -e 'tell application "Cursor" to activate'`);
-    await delay(200); // Wait for app to come to front
-    
-    // Then send the keystroke
+    await delay(200);
     await execPromise(`osascript -e 'tell application "System Events" to keystroke return using {command down}'`);
     console.log('[cursorInject] Sent Cmd+Enter via AppleScript');
   } else if (process.platform === 'linux') {
-    // For Linux, we need to focus the window first
     await execPromise(`wmctrl -a "Cursor"`);
     await delay(200);
     await execPromise(`xdotool key ctrl+Return`);
     console.log('[cursorInject] Sent Ctrl+Enter via xdotool');
   } else {
-    vscode.window.showWarningMessage('OS‑level fallback not implemented for this platform. Please press Enter manually.');
+    vscode.window.showWarningMessage('OS-level fallback not implemented for this platform. Please press Enter manually.');
   }
 }
 
 function execPromise(cmd: string) {
   return new Promise<void>((resolve, reject) => {
-    exec(cmd, (err) => (err ? reject(err) : resolve()));
+    exec(cmd, (err) => (err != null ? reject(err) : resolve()));
   });
 }
 
-const isMac = () => process.platform === 'darwin';
-const sleep  = (ms:number)=>new Promise(r=>setTimeout(r,ms));
-
-export function deactivate(){}
+export function deactivate() {}

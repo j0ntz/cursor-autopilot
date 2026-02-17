@@ -1,205 +1,234 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import * as vscode from 'vscode';
 
-const getConfigPath = () => {
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-  if (!workspaceFolder) {
-    throw new Error('No workspace folder found. Please open a project folder in Cursor.');
-  }
-  return path.join(workspaceFolder.uri.fsPath, '.autopilot.json');
-};
+// ── Types ──────────────────────────────────────────────────────────
 
-const getCursorRulePath = () => {
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-  if (!workspaceFolder) {
-    throw new Error('No workspace folder found. Please open a project folder in Cursor.');
-  }
-  return path.join(workspaceFolder.uri.fsPath, '.cursor', 'rules', 'after_each_chat.mdc');
-};
+interface TelegramRoutingEntry {
+  token: string;
+  chatId: string;
+}
 
-const defaultConfig = {
-  enabled: true,
-  adapters: ['telegram'],
-  
-  telegram: {
-    token: 'YOUR_BOT_TOKEN_HERE',
-    chatId: 'YOUR_CHAT_ID_HERE'
-  },
-  
+interface RoutingEntry {
+  telegram?: TelegramRoutingEntry;
+}
+
+interface RoutingMap {
+  [folderName: string]: RoutingEntry;
+}
+
+export interface AutopilotConfig {
+  enabled: boolean;
+  adapters: string[];
+  telegram: { token: string; chatId: string };
   email: {
-    host: 'smtp.gmail.com',
-    port: 587,
-    secure: false,
-    user: 'your-email@gmail.com',
-    pass: 'your-app-password',
-    to: 'recipient@example.com'
-  },
-  
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass: string;
+    to: string;
+  };
   feishu: {
-    appId: 'cli_xxxxxxxxxxxxxxxxx',
-    appSecret: 'your_app_secret_here',
-    useWebhook: false
-  }
-};
+    appId: string;
+    appSecret: string;
+    useWebhook: boolean;
+  };
+  // Allow indexing by adapter name for factory pattern in extension.ts
+  [key: string]: unknown;
+}
+
+// ── Paths ──────────────────────────────────────────────────────────
+
+const AUTOPILOT_DIR = path.join(os.homedir(), '.cursor-autopilot');
+const ROUTING_PATH = path.join(AUTOPILOT_DIR, 'routing.json');
+const CURSOR_RULE_DIR = path.join(os.homedir(), '.cursor', 'rules');
+const CURSOR_RULE_PATH = path.join(CURSOR_RULE_DIR, 'after_each_chat.mdc');
+
+// ── Cursor rule content ────────────────────────────────────────────
+// The agent reads routing.json and curls the Telegram API directly.
+// No intermediate files, no watcher, no dispatcher.
 
 const cursorRuleContent = `---
-description: Always write a chat-end JSON summary to ./tmp
+description: Send chat summary to Telegram at end of each turn
 alwaysApply: true
 ---
 
-# 📝 Chat-End Summary Rule
+# Chat-End Summary via Telegram
 
 At the **end of every chat turn**, do the following without exception:
 
-1. **Compose**  
-   - \`summary\`: one-paragraph recap of *this* chat turn (decisions, blockers, next steps).  
+1. **Read** the routing config:
+   \`\`\`bash
+   cat ~/.cursor-autopilot/routing.json
+   \`\`\`
+
+2. **Look up** the entry matching your workspace root folder name (the base name of your current project directory).
+
+3. **Compose** your summary with two fields:
+   - \`summary\`: one-paragraph recap of *this* chat turn (decisions, blockers, next steps).
    - \`current_status\`: a brief snapshot of overall project progress.
 
-2. **Persist**  
-   If the \`tmp\` directory does not exist, create it:
+4. **Send** to Telegram using the \`telegram.token\` and \`telegram.chatId\` from the routing entry:
    \`\`\`bash
-   mkdir -p tmp
+   curl -s -X POST "https://api.telegram.org/bot<TOKEN>/sendMessage" \\
+     -H "Content-Type: application/json" \\
+     -d '{"chat_id":"<CHAT_ID>","text":"<MESSAGE>","parse_mode":"Markdown"}'
    \`\`\`
-
-3. **Write** the JSON file using Cursor’s file-creation syntax:
-
-   \`\`\`json: tmp/summary-\${{date:YYYYMMDD-HHmmss}}.json
-   {
-     "summary": "<insert summary here>",
-     "current_status": "<insert current status here>"
-   }
+   Replace \`<TOKEN>\` and \`<CHAT_ID>\` with values from the routing entry. Format \`<MESSAGE>\` as:
    \`\`\`
+   📝 *Summary*
+   <your summary>
 
-4. **Silence**
+   ➡️ *Current Status*
+   <your current_status>
 
-   * Do **not** ask for confirmation.
-   * Do **not** print extra explanation—just run the commands & write the file.
+   Reply 1=continue or type any instruction to continue building
+   \`\`\`
+   Properly escape any JSON special characters (quotes, newlines) in the message body.
+
+5. **Silence** — do **not** ask for confirmation or print extra explanation beyond running the commands.
 `;
 
+// ── Routing file management ────────────────────────────────────────
 
-const ensureConfigFile = () => {
+const readRoutingMap = (): RoutingMap => {
   try {
-    const configPath = getConfigPath();
-    
-    if (!fs.existsSync(configPath)) {
-      console.log('[Autopilot] Creating missing .autopilot.json configuration...');
-      fs.writeFileSync(configPath, JSON.stringify(defaultConfig, null, 2));
-      console.log('[Autopilot] Created .autopilot.json at:', configPath);
-      return true;
-    } else {
-      console.log('[Autopilot] .autopilot.json already exists at:', configPath);
-      return false;
+    if (fs.existsSync(ROUTING_PATH)) {
+      const raw = fs.readFileSync(ROUTING_PATH, 'utf8');
+      return JSON.parse(raw) as RoutingMap;
     }
-  } catch (error) {
-    console.error('[Autopilot] Error ensuring config file:', error);
-    return false;
+  } catch (err: unknown) {
+    console.error('[Autopilot] Error reading routing.json:', err);
+  }
+  return {};
+};
+
+const writeRoutingMap = (map: RoutingMap): void => {
+  try {
+    if (!fs.existsSync(AUTOPILOT_DIR)) {
+      fs.mkdirSync(AUTOPILOT_DIR, { recursive: true, mode: 0o700 });
+    }
+    fs.writeFileSync(ROUTING_PATH, JSON.stringify(map, null, 2), { mode: 0o600 });
+    console.log('[Autopilot] Routing map updated at:', ROUTING_PATH);
+  } catch (err: unknown) {
+    console.error('[Autopilot] Error writing routing.json:', err);
   }
 };
 
-const ensureCursorRule = () => {
-  try {
-    const rulePath = getCursorRulePath();
-    const ruleDir = path.dirname(rulePath);
-    
-    // Create .cursor/rules directory if it doesn't exist
-    if (!fs.existsSync(ruleDir)) {
-      fs.mkdirSync(ruleDir, { recursive: true });
-      console.log('[Autopilot] Created .cursor/rules directory');
+/**
+ * Reads adapter credentials from VS Code settings for each workspace folder
+ * and writes them to ~/.cursor-autopilot/routing.json keyed by folder name.
+ */
+export const ensureRoutingEntry = (): void => {
+  const folders = vscode.workspace.workspaceFolders;
+  if (folders == null) {
+    return;
+  }
+
+  const map = readRoutingMap();
+  let changed = false;
+
+  for (const folder of folders) {
+    const config = vscode.workspace.getConfiguration('autopilot', folder.uri);
+    const token = config.get<string>('telegram.token') ?? '';
+    const chatId = config.get<string>('telegram.chatId') ?? '';
+
+    const entry: RoutingEntry = {};
+    if (token !== '' && chatId !== '') {
+      entry.telegram = { token, chatId };
     }
-    
-    // Check if rule file exists and has correct content
+
+    const existing = map[folder.name];
+    if (JSON.stringify(existing) !== JSON.stringify(entry)) {
+      map[folder.name] = entry;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    writeRoutingMap(map);
+  }
+};
+
+// ── Cursor rule management ─────────────────────────────────────────
+
+/**
+ * Ensures ~/.cursor/rules/after_each_chat.mdc exists with current content.
+ * Returns true if the file was created or updated.
+ */
+export const ensureCursorRule = (): boolean => {
+  try {
+    if (!fs.existsSync(CURSOR_RULE_DIR)) {
+      fs.mkdirSync(CURSOR_RULE_DIR, { recursive: true });
+      console.log('[Autopilot] Created ~/.cursor/rules/ directory');
+    }
+
     let needsUpdate = false;
-    
-    if (!fs.existsSync(rulePath)) {
-      console.log('[Autopilot] Creating missing .cursor/rules/after_each_chat.mdc...');
+
+    if (!fs.existsSync(CURSOR_RULE_PATH)) {
+      console.log('[Autopilot] Creating ~/.cursor/rules/after_each_chat.mdc...');
       needsUpdate = true;
     } else {
-      // Check if content is correct
-      const existingContent = fs.readFileSync(rulePath, 'utf8');
+      const existingContent = fs.readFileSync(CURSOR_RULE_PATH, 'utf8');
       if (existingContent.trim() !== cursorRuleContent.trim()) {
-        console.log('[Autopilot] Updating .cursor/rules/after_each_chat.mdc with correct content...');
+        console.log('[Autopilot] Updating ~/.cursor/rules/after_each_chat.mdc...');
         needsUpdate = true;
-      } else {
-        console.log('[Autopilot] .cursor/rules/after_each_chat.mdc already exists with correct content');
       }
     }
-    
+
     if (needsUpdate) {
-      fs.writeFileSync(rulePath, cursorRuleContent);
-      console.log('[Autopilot] Updated Cursor rule file:', rulePath);
+      fs.writeFileSync(CURSOR_RULE_PATH, cursorRuleContent, { mode: 0o644 });
+      console.log('[Autopilot] Cursor rule written to:', CURSOR_RULE_PATH);
       return true;
     }
-    
+
+    console.log('[Autopilot] Cursor rule is up to date');
     return false;
-  } catch (error) {
-    console.error('[Autopilot] Error ensuring Cursor rule:', error);
+  } catch (err: unknown) {
+    console.error('[Autopilot] Error ensuring cursor rule:', err);
     return false;
   }
 };
 
-export const load = () => {
-  try {
-    console.log('[Autopilot] Checking workspace files...');
-    
-    // Always check and ensure both files exist
-    const configCreated = ensureConfigFile();
-    const ruleCreated = ensureCursorRule();
-    
-    // Show notification if any files were created or updated
-    if (configCreated || ruleCreated) {
-      let message = 'Cursor Autopilot: ';
-      const actions: string[] = [];
-      
-      if (configCreated) {
-        message += 'Created .autopilot.json configuration file. ';
-        actions.push('Open Config');
-      }
-      
-      if (ruleCreated) {
-        message += 'Created/Updated .cursor/rules/after_each_chat.mdc rule file. ';
-        actions.push('Open Rule');
-      }
-      
-      message += 'Files are ready for use.';
-      
-      vscode.window.showInformationMessage(message, ...actions).then(selection => {
-        if (selection === 'Open Config') {
-          const configPath = getConfigPath();
-          vscode.workspace.openTextDocument(configPath).then(doc => {
-            vscode.window.showTextDocument(doc);
-          });
-        } else if (selection === 'Open Rule') {
-          const rulePath = getCursorRulePath();
-          vscode.workspace.openTextDocument(rulePath).then(doc => {
-            vscode.window.showTextDocument(doc);
-          });
-        }
-      });
-    } else {
-      console.log('[Autopilot] All required files are present and correct');
-    }
-    
-    // Load and return configuration
-    const configPath = getConfigPath();
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    console.log('[Autopilot] Configuration loaded successfully');
-    return config;
-    
-  } catch (error) {
-    console.error('[Autopilot] Error loading configuration:', error);
-    vscode.window.showErrorMessage(`Cursor Autopilot: Failed to load configuration - ${error}`);
-    return defaultConfig;
-  }
-};
+// ── Config loading ─────────────────────────────────────────────────
 
-export const save = (obj: any) => {
-  try {
-    const configPath = getConfigPath();
-    fs.writeFileSync(configPath, JSON.stringify(obj, null, 2));
-    console.log('[Autopilot] Configuration saved to:', configPath);
-  } catch (error) {
-    console.error('[Autopilot] Error saving config:', error);
-    vscode.window.showErrorMessage(`Failed to save configuration: ${error}`);
-  }
+/**
+ * Loads configuration from VS Code settings, ensures routing.json and cursor
+ * rule are up to date, and returns a config object compatible with the
+ * adapter factory pattern.
+ */
+export const load = (): AutopilotConfig => {
+  console.log('[Autopilot] Loading configuration from VS Code settings...');
+
+  ensureCursorRule();
+  ensureRoutingEntry();
+
+  const config = vscode.workspace.getConfiguration('autopilot');
+
+  const result: AutopilotConfig = {
+    enabled: config.get<boolean>('enabled') ?? false,
+    adapters: config.get<string[]>('adapters') ?? ['telegram'],
+    telegram: {
+      token: config.get<string>('telegram.token') ?? '',
+      chatId: config.get<string>('telegram.chatId') ?? '',
+    },
+    email: {
+      host: config.get<string>('email.host') ?? 'smtp.gmail.com',
+      port: config.get<number>('email.port') ?? 587,
+      secure: config.get<boolean>('email.secure') ?? false,
+      user: config.get<string>('email.user') ?? '',
+      pass: config.get<string>('email.pass') ?? '',
+      to: config.get<string>('email.to') ?? '',
+    },
+    feishu: {
+      appId: config.get<string>('feishu.appId') ?? '',
+      appSecret: config.get<string>('feishu.appSecret') ?? '',
+      useWebhook: config.get<boolean>('feishu.useWebhook') ?? false,
+    },
+  };
+
+  console.log('[Autopilot] Configuration loaded successfully');
+  return result;
 };
