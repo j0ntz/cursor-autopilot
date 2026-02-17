@@ -42,53 +42,150 @@ export interface AutopilotConfig {
 // ── Paths ──────────────────────────────────────────────────────────
 
 const AUTOPILOT_DIR = path.join(os.homedir(), '.cursor-autopilot');
+const OUTBOX_DIR = path.join(AUTOPILOT_DIR, 'outbox');
 const ROUTING_PATH = path.join(AUTOPILOT_DIR, 'routing.json');
+const SEND_SCRIPT_PATH = path.join(AUTOPILOT_DIR, 'telegram-send.sh');
 const CURSOR_RULE_DIR = path.join(os.homedir(), '.cursor', 'rules');
 const CURSOR_RULE_PATH = path.join(CURSOR_RULE_DIR, 'after_each_chat.mdc');
 
 // ── Cursor rule content ────────────────────────────────────────────
-// The agent reads routing.json and curls the Telegram API directly.
-// No intermediate files, no watcher, no dispatcher.
+// XML-structured per authoring conventions. The companion script at
+// ~/.cursor-autopilot/telegram-send.sh handles splitting, rate limiting,
+// and Telegram API calls. The agent only writes a file and invokes it.
 
 const cursorRuleContent = `---
-description: Send chat summary to Telegram at end of each turn
+description: Send full chat response to Telegram at end of each turn
 alwaysApply: true
 ---
 
-# Chat-End Summary via Telegram
+<goal>Send the full response of every chat turn to Telegram via chunked messages.</goal>
 
-At the **end of every chat turn**, do the following without exception:
+<rules>
+<rule id="every-turn">Execute at the end of every chat turn without exception.</rule>
+<rule id="full-response">Send the complete response content, not an abbreviated summary.</rule>
+<rule id="no-confirmation">Do not ask for confirmation or print extra explanation.</rule>
+<rule id="script-sends">The companion script handles message splitting and Telegram API calls. Do not curl Telegram directly.</rule>
+</rules>
 
-1. **Read** the routing config:
-   \`\`\`bash
-   cat ~/.cursor-autopilot/routing.json
-   \`\`\`
+<step id="1" name="Write response to outbox">
+Write your full response for this turn to a timestamped file using the file Write tool:
+- Path: \`~/.cursor-autopilot/outbox/{YYYYMMDD-HHmmss}.md\`
+- Content: the complete text you displayed to the user this turn
+</step>
 
-2. **Look up** the entry matching your workspace root folder name (the base name of your current project directory).
+<step id="2" name="Send via companion script">
+Run the send script with your workspace folder name and the file path from step 1:
+\`\`\`bash
+bash ~/.cursor-autopilot/telegram-send.sh "$(basename "$PWD")" "<path-from-step-1>"
+\`\`\`
+The script reads \`~/.cursor-autopilot/routing.json\`, splits the message into chunks that fit Telegram's 4096-character limit, and sends each sequentially.
+</step>
+`;
 
-3. **Compose** your summary with two fields:
-   - \`summary\`: one-paragraph recap of *this* chat turn (decisions, blockers, next steps).
-   - \`current_status\`: a brief snapshot of overall project progress.
+// ── Companion send script ──────────────────────────────────────────
+// Bash wrapper delegating to python3 for JSON parsing, UTF-8 aware
+// splitting, and sequential sending with rate-limit delays.
 
-4. **Send** to Telegram using the \`telegram.token\` and \`telegram.chatId\` from the routing entry:
-   \`\`\`bash
-   curl -s -X POST "https://api.telegram.org/bot<TOKEN>/sendMessage" \\
-     -H "Content-Type: application/json" \\
-     -d '{"chat_id":"<CHAT_ID>","text":"<MESSAGE>","parse_mode":"Markdown"}'
-   \`\`\`
-   Replace \`<TOKEN>\` and \`<CHAT_ID>\` with values from the routing entry. Format \`<MESSAGE>\` as:
-   \`\`\`
-   📝 *Summary*
-   <your summary>
+const sendScriptContent = `#!/usr/bin/env bash
+set -euo pipefail
 
-   ➡️ *Current Status*
-   <your current_status>
+# telegram-send.sh — Split and send a message file to Telegram
+# Managed by Cursor Autopilot extension. Do not edit manually.
+# Usage: telegram-send.sh <workspace-folder-name> <message-file>
 
-   Reply 1=continue or type any instruction to continue building
-   \`\`\`
-   Properly escape any JSON special characters (quotes, newlines) in the message body.
+WORKSPACE="\${1:?Usage: telegram-send.sh <workspace-name> <message-file>}"
+MSGFILE="\${2:?Usage: telegram-send.sh <workspace-name> <message-file>}"
+ROUTING="$HOME/.cursor-autopilot/routing.json"
 
-5. **Silence** — do **not** ask for confirmation or print extra explanation beyond running the commands.
+[[ -f "$ROUTING" ]] || { echo "ERROR: $ROUTING not found" >&2; exit 1; }
+[[ -f "$MSGFILE" ]] || { echo "ERROR: $MSGFILE not found" >&2; exit 1; }
+
+exec python3 - "$WORKSPACE" "$MSGFILE" "$ROUTING" << 'PYEOF'
+import json, subprocess, sys, time
+
+MAX_CHARS = 4096
+DELAY = 0.3
+
+workspace = sys.argv[1]
+msgfile = sys.argv[2]
+routingfile = sys.argv[3]
+
+with open(routingfile) as f:
+    routing = json.load(f)
+
+entry = routing.get(workspace, {}).get("telegram")
+if not entry:
+    print(f"ERROR: no telegram config for '{workspace}'", file=sys.stderr)
+    sys.exit(1)
+
+token = entry["token"]
+chat_id = entry["chatId"]
+
+with open(msgfile) as f:
+    text = f.read().strip()
+
+if not text:
+    sys.exit(0)
+
+def split_message(text, limit):
+    chunks = []
+    buf = ""
+    for para in text.split("\\n\\n"):
+        test = (buf + "\\n\\n" + para).strip() if buf else para
+        if len(test) <= limit:
+            buf = test
+        else:
+            if buf:
+                chunks.append(buf)
+            # Handle oversized paragraphs by splitting at line boundaries
+            if len(para) <= limit:
+                buf = para
+            else:
+                lines = para.split("\\n")
+                buf = ""
+                for line in lines:
+                    test = (buf + "\\n" + line).strip() if buf else line
+                    if len(test) <= limit:
+                        buf = test
+                    else:
+                        if buf:
+                            chunks.append(buf)
+                        while len(line) > limit:
+                            chunks.append(line[:limit])
+                            line = line[limit:]
+                        buf = line
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+chunks = split_message(text, MAX_CHARS)
+total = len(chunks)
+ok = 0
+
+for i, chunk in enumerate(chunks):
+    tag = f"[{i+1}/{total}] " if total > 1 else ""
+    body = json.dumps({"chat_id": chat_id, "text": tag + chunk})
+    r = subprocess.run(
+        ["curl", "-s", "-X", "POST",
+         f"https://api.telegram.org/bot{token}/sendMessage",
+         "-H", "Content-Type: application/json",
+         "-d", body],
+        capture_output=True, text=True
+    )
+    try:
+        resp = json.loads(r.stdout)
+        if resp.get("ok"):
+            ok += 1
+        else:
+            desc = resp.get("description", "unknown")
+            print(f"WARN chunk {i+1}: {desc}", file=sys.stderr)
+    except json.JSONDecodeError:
+        print(f"WARN chunk {i+1}: bad response", file=sys.stderr)
+    if i < total - 1:
+        time.sleep(DELAY)
+
+print(f"sent={ok}/{total}")
+PYEOF
 `;
 
 // ── Routing file management ────────────────────────────────────────
@@ -152,6 +249,48 @@ export const ensureRoutingEntry = (): void => {
   }
 };
 
+// ── Send script management ─────────────────────────────────────────
+
+/**
+ * Ensures ~/.cursor-autopilot/telegram-send.sh exists with current content.
+ * Also ensures the outbox directory exists for message files.
+ */
+export const ensureSendScript = (): boolean => {
+  try {
+    if (!fs.existsSync(AUTOPILOT_DIR)) {
+      fs.mkdirSync(AUTOPILOT_DIR, { recursive: true, mode: 0o700 });
+    }
+    if (!fs.existsSync(OUTBOX_DIR)) {
+      fs.mkdirSync(OUTBOX_DIR, { recursive: true, mode: 0o700 });
+    }
+
+    let needsUpdate = false;
+
+    if (!fs.existsSync(SEND_SCRIPT_PATH)) {
+      console.log('[Autopilot] Creating telegram-send.sh...');
+      needsUpdate = true;
+    } else {
+      const existing = fs.readFileSync(SEND_SCRIPT_PATH, 'utf8');
+      if (existing.trim() !== sendScriptContent.trim()) {
+        console.log('[Autopilot] Updating telegram-send.sh...');
+        needsUpdate = true;
+      }
+    }
+
+    if (needsUpdate) {
+      fs.writeFileSync(SEND_SCRIPT_PATH, sendScriptContent, { mode: 0o755 });
+      console.log('[Autopilot] Send script written to:', SEND_SCRIPT_PATH);
+      return true;
+    }
+
+    console.log('[Autopilot] Send script is up to date');
+    return false;
+  } catch (err: unknown) {
+    console.error('[Autopilot] Error ensuring send script:', err);
+    return false;
+  }
+};
+
 // ── Cursor rule management ─────────────────────────────────────────
 
 /**
@@ -203,6 +342,7 @@ export const load = (): AutopilotConfig => {
   console.log('[Autopilot] Loading configuration from VS Code settings...');
 
   ensureCursorRule();
+  ensureSendScript();
   ensureRoutingEntry();
 
   const config = vscode.workspace.getConfiguration('autopilot');
