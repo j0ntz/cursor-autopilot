@@ -104,7 +104,9 @@ export function activate(ctx: vscode.ExtensionContext) {
     // Wire inbound replies to Cursor chat injection
     actives.forEach(a => a.onReply(r => {
       const resp = r.trim() === '1' ? 'Continue' : r.trim() === '2' ? 'Stop' : r;
-      sendToChat(resp);
+      injectWithFocus(resp).catch((err: unknown) => {
+        console.error('[Autopilot] Injection failed:', err);
+      });
     }));
 
     // ── React to settings changes ─────────────────────────────────
@@ -211,11 +213,58 @@ function delay(ms: number) {
   return new Promise(r => setTimeout(r, ms));
 }
 
+async function focusThisWindow(): Promise<boolean> {
+  const workspaceName = vscode.workspace.name ?? '';
+
+  if (process.platform === 'darwin' && workspaceName !== '') {
+    const script = `
+      tell application "System Events"
+        tell process "Cursor"
+          set frontmost to true
+          repeat with w in windows
+            if name of w contains "${workspaceName}" then
+              perform action "AXRaise" of w
+              return "ok"
+            end if
+          end repeat
+        end tell
+      end tell
+      return "not_found"
+    `;
+    try {
+      const result = await execPromiseOutput(`osascript -e '${script}'`);
+      console.log('[Autopilot] focusThisWindow result:', result.trim());
+      return result.trim() === 'ok';
+    } catch (err: unknown) {
+      console.error('[Autopilot] focusThisWindow failed:', err);
+      return false;
+    }
+  } else if (process.platform === 'linux' && workspaceName !== '') {
+    try {
+      await execPromise(`wmctrl -a "${workspaceName}"`);
+      return true;
+    } catch (err: unknown) {
+      console.error('[Autopilot] focusThisWindow failed:', err);
+      return false;
+    }
+  }
+  return false;
+}
+
+async function injectWithFocus(text: string) {
+  if (!vscode.window.state.focused) {
+    console.log('[Autopilot] Window unfocused, focusing before injection...');
+    await focusThisWindow();
+    await delay(500);
+  }
+  await injectTextToChat(text);
+}
+
 async function osLevelSend() {
   console.log('[cursorInject] Using OS-level fallback...');
 
   if (process.platform === 'darwin') {
-    await execPromise(`osascript -e 'tell application "Cursor" to activate'`);
+    await focusThisWindow();
     await delay(200);
     await execPromise(`osascript -e 'tell application "System Events" to keystroke return using {command down}'`);
     console.log('[cursorInject] Sent Cmd+Enter via AppleScript');
@@ -232,6 +281,12 @@ async function osLevelSend() {
 function execPromise(cmd: string) {
   return new Promise<void>((resolve, reject) => {
     exec(cmd, (err) => (err != null ? reject(err) : resolve()));
+  });
+}
+
+function execPromiseOutput(cmd: string) {
+  return new Promise<string>((resolve, reject) => {
+    exec(cmd, (err, stdout) => (err != null ? reject(err) : resolve(stdout)));
   });
 }
 
