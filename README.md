@@ -18,131 +18,98 @@
 
 ## Overview
 
-The Cursor Autopilot automatically captures Cursor chat summaries, pushes them to your preferred communication channels, and allows you to inject replies back into Cursor to continue or stop the coding session. 
+Cursor Autopilot sends your full AI chat responses to Telegram (or Email/Feishu), and lets you reply from your phone to continue or redirect the coding session. Zero files are created in your repository — all configuration lives in VS Code settings and the user home directory.
 
 ## Installation
 
-### Marketplace Installation (Recommended)
+### Marketplace (Recommended)
 
-To install Cursor Autopilot directly from the Extensions Marketplace:
-
-| Step | Cursor |
+| Step | Action |
 | --- | --- |
-| 1 | Open Cursor. |
-| 2 | Search for Cursor Autopilot in the Extensions Marketplace (Ctrl/CMD-Shift-X). |
-| 3 | Click **Install**. |
-| 4 | Open any project folder in Cursor. |
-| 5 | Cursor Autopilot will automatically check and create the required files: `.autopilot.json` and `.cursor/rules/after_each_chat.mdc`. |
-| 6 | Configure your preferred adapter (Telegram, Email, or Feishu) in the `.autopilot.json` file. |
-
-> [!NOTE]
-> As a Cursor user, if you try to install from the Visual Studio Marketplace website banner you might find yourself in a state where VSCode has SpecStory installed but Cursor doesn't.
+| 1 | Open Cursor |
+| 2 | Search for **Cursor Autopilot** in Extensions (`Ctrl/Cmd+Shift+X`) |
+| 3 | Click **Install** |
+| 4 | Open any project folder |
+| 5 | Configure your adapter via **Settings > search "autopilot"** |
 
 ### Manual Installation
 
-Alternatively, if you cannot find in Extension Marketplace, you can manually install the extension:
+```bash
+git clone https://github.com/heyzgj/cursor-autopilot
+cd cursor-autopilot
+npm install
+npm run compile
+npx vsce package
+code --install-extension cursor-autopilot-*.vsix
+```
 
-1.  **Clone the repository and install dependencies:**
-    ```bash
-    git clone https://github.com/heyzgj/cursor-autopilot
-    cd cursor-autopilot
-    npm install
-    ```
-2.  **Compile and package**:
-    ```bash
-    npm run compile
-    npx vsce package
-    ```
-4.  **Move to project and install extension**:
-    ```bash
-    code --install-extension cursor-autopilot.vsix
-    ```
-5. **Restart Cursor** to activate the extension. The `.autopilot.json` file will be created automatically.
+Restart Cursor to activate.
 
 ## Configuration
 
-The extension automatically checks and creates the required files whenever you open a workspace:
+All configuration is done through **VS Code Settings** (no config files in your repo).
 
-1. **`.autopilot.json`** - Configuration file with adapter settings
-2. **`.cursor/rules/after_each_chat.mdc`** - Cursor rule for capturing chat summaries
+Open Settings (`Cmd+,`) and search for `autopilot`, or edit `settings.json` directly:
 
-If files are missing or have incorrect content, they will be automatically created/updated.
-
-**Example `.autopilot.json` structure:**
-
-```json
+```jsonc
 {
-  "enabled": true,
-  "adapters": ["telegram"],
-  
-  "telegram": {
-    "token": "YOUR_BOT_TOKEN_HERE",
-    "chatId": "YOUR_CHAT_ID_HERE"
-  },
-  
-  "email": {
-    "host": "smtp.gmail.com",
-    "port": 587,
-    "secure": false,
-    "user": "your-email@gmail.com",
-    "pass": "your-app-password",
-    "to": "recipient@example.com"
-  },
-  
-  "feishu": {
-    "appId": "cli_xxxxxxxxxxxxxxxxx",
-    "appSecret": "your_app_secret_here",
-    "useWebhook": false
-  }
+  "autopilot.enabled": true,
+  "autopilot.adapters": ["telegram"],
+  "autopilot.telegram.token": "123456:ABC-DEF...",
+  "autopilot.telegram.chatId": "987654321"
 }
 ```
 
-Simply replace the placeholder values with your actual configuration. The extension will show a warning message if configuration is needed.
+### Per-Workspace Bots
 
-### Cursor Rule Configuration
+Each Cursor window can have its own Telegram bot. Set adapter credentials in **Workspace** settings (Settings > Workspace tab) to override user-level defaults. This means different projects can notify different Telegram chats.
 
-The extension automatically manages the Cursor rule file at `.cursor/rules/after_each_chat.mdc`. This file is checked and updated every time you open a workspace to ensure it has the correct content.
+### Telegram Setup
 
-Ensure that `alwaysApply: true` is set to guarantee the rule is always active.
+1. Create a bot via `@BotFather` on Telegram — save the token.
+2. Get your chat ID from `@userinfobot`.
+3. Set `autopilot.telegram.token` and `autopilot.telegram.chatId` in VS Code settings.
 
-## Usage
+### Email / Feishu
 
-1.  **Start Chat**: Initiate an AI chat session in Cursor.
-2.  **Receive Notification**: Get a summary of the AI's progress on your configured external channel.
-3.  **Reply with Instructions**:
-    *   `1` = Continue AI work.
-    *   Any other text = Send custom instructions directly to the AI.
-4.  **AI Continues**: The AI in Cursor will respond based on your input.
+See the [Setup Guide](docs/SETUP_GUIDE.md) for Email and Feishu configuration.
 
-For practical usage examples and advanced workflows, see the [SETUP_GUIDE](docs/SETUP_GUIDE.md).
+## How It Works
+
+**Outbound (Cursor → Telegram):** At the end of each AI chat turn, the agent writes its full response to `~/.cursor-autopilot/outbox/` and runs a companion script (`telegram-send.sh`) that splits the message into 4096-character chunks and sends them to Telegram.
+
+**Inbound (Telegram → Cursor):** The extension polls Telegram for replies and injects them into the Cursor chat composer:
+- `1` = Continue
+- `2` = Stop
+- Any other text = custom instruction sent directly to the AI
+
+### What Gets Created
+
+The extension manages these files in your home directory (never in the repo):
+
+| File | Purpose |
+| --- | --- |
+| `~/.cursor/rules/after_each_chat.mdc` | Cursor rule instructing the agent to send responses to Telegram |
+| `~/.cursor-autopilot/routing.json` | Maps workspace folder names to adapter credentials |
+| `~/.cursor-autopilot/telegram-send.sh` | Companion script for chunked message sending |
+| `~/.cursor-autopilot/outbox/` | Temporary message files (written by agent, read by script) |
 
 ## Testing
 
-You can test the extension's injection functionality:
-
-*   **Quick Test**: Open Command Palette (`Cmd+Shift+P`) and execute `Inject text into Cursor Chat`, then type your message.
+Open Command Palette (`Cmd+Shift+P`) and run **Inject text into Cursor Chat** to test the injection mechanism.
 
 ## Documentation
 
-For comprehensive details on setup, usage, development, and troubleshooting, please refer to the [SETUP_GUIDE](docs/SETUP_GUIDE.md).
+See the [Setup Guide](docs/SETUP_GUIDE.md) for detailed setup, adapter configuration, and troubleshooting.
 
 ## Support
 
-If you encounter any bugs or have feature requests, please open an issue on our [GitHub repository](https://github.com/heyzgj/cursor-autopilot/issues).
+Open an issue on [GitHub](https://github.com/heyzgj/cursor-autopilot/issues) for bugs or feature requests.
 
 ## Contributing
 
-We welcome contributions! Please open a GitHub issue to discuss your ideas or proposed changes with the core team before submitting pull requests.
+We welcome contributions. Please open a GitHub issue to discuss your ideas before submitting pull requests.
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for full details.
-
-## Acknowledgments
-
-*   Built specifically for the Cursor AI editor.
-*   Inspired by the need for enhanced remote coding collaboration.
-
----
-
-**⭐ Star this repo if you find it useful!**
+MIT — see [LICENSE](LICENSE).

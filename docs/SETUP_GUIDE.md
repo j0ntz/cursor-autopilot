@@ -1,214 +1,156 @@
-
-# Cursor Autopilot - SETUP GUIDE
+# Cursor Autopilot — Setup Guide
 
 ## 1. Overview
 
-The Cursor Autopilot allows you to remotely control your Cursor agent. It captures chat summaries and next steps from Cursor, pushes them to your chosen communication channel (e.g., Telegram, Email, Feishu), and allows you to reply to continue the building process, or provide new instructions. This enables continuous coding and guidance from anywhere, without cloud dependencies.
+Cursor Autopilot sends your AI chat responses to external channels (Telegram, Email, Feishu) and lets you reply to continue or redirect the coding session. All configuration lives in VS Code settings — no files are created in your repository.
 
-## 2. Key Features
+## 2. Prerequisites
 
--   **Remote Control**: Guide your Cursor AI from external communication channels.
--   **Multi-channel Support**: Currently supports Telegram, Email, and Feishu, with easy extensibility.
--   **Seamless Integration**: Automatically captures Cursor chat summaries and injects replies back into Cursor.
--   **Robust Message Delivery**: Employs a multi-layer fallback mechanism to ensure messages are sent successfully.
+- Node.js >= 18 LTS
+- VS Code or Cursor >= 1.99
+- python3 (required by the companion send script)
+- A Telegram Bot token + chat ID, or Email/Feishu credentials
 
-## 3. Setup Guide
+## 3. Installation
 
-### 3.1. Prerequisites
+### Marketplace
 
--   Node.js (>= 18 LTS)
--   VS Code or Cursor (= 1.99 / 2025.4)
--   `yo`, `generator-code`, `vsce` (install via `npm i -g yo generator-code vsce`)
--   A mail account (Gmail/QQ/Outlook) or a Telegram Bot token + chat ID, or Feishu App ID + App Secret.
+Search for **Cursor Autopilot** in the Extensions panel (`Ctrl/Cmd+Shift+X`) and click Install.
 
-### 3.2. Installation
+### Manual
 
-1.  **Clone the repository and install dependencies:**
-    ```bash
-    git clone https://github.com/heyzgj/cursor-autopilot
-    cd cursor-autopilot
-    npm install
-    ```
-2.  **Scaffold the extension:**
-    ```bash
-    yo code                       # Select "New TypeScript Extension"
-    # Set Extension identifier: cursor-autopilot
-    # Bundle yes?
-    ```
-3.  **Install adapter packages:**
-    ```bash
-    npm i nodemailer node-telegram-bot-api
-    ```
-4.  **Copy core utilities and adapters**: Copy the provided code for `src/core/` and `src/adapters/` from the development guide.
-5.  **Compile and Package:**
-    ```bash
-    npm run compile
-    vsce package
-    ```
-6.  **Install the extension in Cursor:**
-    ```bash
-    cursor --install-extension cursor-autopilot-0.0.1.vsix
-    ```
-7.  **Restart Cursor** to activate the extension.
+```bash
+git clone https://github.com/heyzgj/cursor-autopilot
+cd cursor-autopilot
+npm install
+npm run compile
+npx vsce package
+code --install-extension cursor-autopilot-*.vsix
+```
 
-### 3.3. Configuration (`.autopilot.json`)
+Restart Cursor to activate.
 
-Create a `.autopilot.json` file in your project root. This file controls the extension's behavior and adapter settings. The extension will create this file on first run with default values. You can edit it directly or via Cursor's Settings UI.
+## 4. Configuration
 
-```json
+All settings are configured through **VS Code Settings** (`Cmd+,` or `Ctrl+,`). Search for `autopilot`.
+
+### 4.1. Telegram
+
+1. Create a bot via `@BotFather` on Telegram and save the token.
+2. Get your chat ID from `@userinfobot`.
+3. In VS Code Settings, set:
+
+```jsonc
 {
-  "enabled": true,             // Global switch to enable/disable autopilot
-  "adapters": ["telegram"],    // List of enabled adapters (e.g., "telegram", "email", "feishu")
-
-  "telegram": {
-    "token": "YOUR_BOT_TOKEN_HERE",
-    "chatId": "YOUR_CHAT_ID_HERE"
-  },
-  "email": {
-    "host": "smtp.gmail.com",
-    "port": 587,
-    "secure": false,
-    "user": "your-email@gmail.com",
-    "pass": "your-app-password", // Use app password for Gmail
-    "to": "recipient@example.com"
-  },
-  "feishu": {
-    "appId": "cli_XXXXXX", // Your Feishu App ID
-    "appSecret": "your_app_secret_here", // Your Feishu App Secret
-    "useWebhook": false // Set to true for webhook mode, false for long connection mode
-  }
+  "autopilot.enabled": true,
+  "autopilot.adapters": ["telegram"],
+  "autopilot.telegram.token": "YOUR_BOT_TOKEN",
+  "autopilot.telegram.chatId": "YOUR_CHAT_ID"
 }
 ```
 
-#### Telegram Specific Configuration:
+#### Per-Workspace Bots
 
-1.  Create a new bot via `@BotFather` on Telegram and get its token.
-2.  Get your chat ID from `@userinfobot`.
+To use different Telegram bots for different projects, set the token and chatId in **Workspace** settings (Settings > Workspace tab). Each Cursor window reads its own workspace-scoped settings independently.
 
-#### Feishu Specific Configuration:
+### 4.2. Email
 
-1.  **Create Feishu App**: Log in to [Feishu Developer Platform](https://open.feishu.cn/) and create an enterprise custom app. Record `App ID` and `App Secret`.
-2.  **Configure App Permissions**: Ensure the app has these bot permissions:
-    -   `im:message` (read/send single/group messages)
-    -   `im:message.group_at_msg` (receive group @bot messages)
-    -   `im:message.p2p_msg` (receive direct messages to bot)
-3.  **Enable Event Subscription**: In the app admin, go to "Event Subscription". Enable "Long Connection Mode" (no URL/encryption needed). Subscribe to `im.message.receive_v1`.
-
-### 3.4. Cursor Rule
-
-To enable Cursor Autopilot to capture chat summaries, you must add the following rule to your project's `.cursor/rules/after_each_chat.mdc`(create one!) file:
-
-```yaml
----
-description: Always write a chat-end JSON summary to ./tmp
-alwaysApply: true
----
-
-# 📝 Chat-End Summary Rule
-
-At the **end of every chat turn**, do the following without exception:
-
-1. **Compose**  
-   - `summary`: one-paragraph recap of *this* chat turn (decisions, blockers, next steps).  
-   - `current_status`: a brief snapshot of overall project progress.
-
-2. **Persist**  
-   If the `tmp` directory does not exist, create it:
-   ```bash
-   mkdir -p tmp
-    ```
-
-3. **Write** the JSON file using Cursor’s file-creation syntax:
-
-   ```json: tmp/summary-${{date:YYYYMMDD-HHmmss}}.json
-   {
-     "summary": "<insert summary here>",
-     "current_status": "<insert current status here>"
-   }
-   ```
-
-4. **Silence**
-
-   * Do **not** ask for confirmation.
-   * Do **not** print extra explanation—just run the commands & write the file.
+```jsonc
+{
+  "autopilot.adapters": ["email"],
+  "autopilot.email.host": "smtp.gmail.com",
+  "autopilot.email.port": 587,
+  "autopilot.email.secure": false,
+  "autopilot.email.user": "your-email@gmail.com",
+  "autopilot.email.pass": "your-app-password",
+  "autopilot.email.to": "recipient@example.com"
+}
 ```
 
-Ensure that `alwaysApply: true` is set to guarantee the rule is always active.
+For Gmail, enable 2FA and create an app password.
 
-## 4. Usage Flow
+### 4.3. Feishu
 
-### 4.1. Basic Workflow
+```jsonc
+{
+  "autopilot.adapters": ["feishu"],
+  "autopilot.feishu.appId": "cli_XXXXXX",
+  "autopilot.feishu.appSecret": "your_app_secret_here",
+  "autopilot.feishu.useWebhook": false
+}
+```
 
-1.  **Start Chat**: Begin an AI chat session in Cursor.
-2.  **Receive Notification**: After the chat, you'll get a summary notification on your configured adapter (e.g., Telegram, Feishu).
-3.  **Reply with Instructions**:
-    -   `1` = Continue AI work.
-    -   Any other text = Send custom instructions to the AI.
-4.  **AI Continues**: The AI will act based on your reply.
+1. Create an app on the [Feishu Developer Platform](https://open.feishu.cn/).
+2. Grant bot permissions: `im:message`, `im:message.group_at_msg`, `im:message.p2p_msg`.
+3. Enable event subscription with Long Connection Mode. Subscribe to `im.message.receive_v1`.
 
-### 4.2. Testing Functionality
+### 4.4. Cursor Rule
 
-**Manual Text Injection**:
-  -   Open Command Palette (`Cmd+Shift+P`)
-  -   Type and execute `Inject text into Cursor Chat` and enter your message.
+The extension automatically manages a Cursor rule at `~/.cursor/rules/after_each_chat.mdc`. This rule instructs the AI agent to send its full response to Telegram at the end of each chat turn. It is created/updated on extension activation — no manual setup required.
 
-## 5. Troubleshooting
+## 5. Architecture
 
-### 5.1. General Issues
+### Files Managed by the Extension
 
--   **Extension Not Active**: Restart Cursor; check if the extension is enabled. Review developer console (F12) for errors.
--   **Messages Not Sent**: Check `.autopilot.json` for correct configuration, ensure `enabled: true`, and verify API keys/IDs.
--   **Command Execution Failure**: Check Cursor's developer console (F12) for detailed logs.
+All in the user home directory (never in the repo):
 
-### 5.2. Telegram Specific Issues
+| File | Purpose |
+| --- | --- |
+| `~/.cursor/rules/after_each_chat.mdc` | Cursor rule for end-of-turn Telegram sends |
+| `~/.cursor-autopilot/routing.json` | Workspace → adapter credential mapping |
+| `~/.cursor-autopilot/telegram-send.sh` | Companion script: splits messages, sends to Telegram |
+| `~/.cursor-autopilot/outbox/` | Temporary message files |
 
--   **Replies from Desktop Telegram Not Working**: This is due to OS-level Enter key behavior. Use mobile Telegram or ensure Cursor is in the foreground. The extension automatically activates the Cursor window before sending.
+### Message Flow
 
-### 5.3. Feishu Specific Issues
+**Outbound (Cursor → Telegram):**
+1. AI agent writes its full response to `~/.cursor-autopilot/outbox/{timestamp}.md`
+2. Agent runs `telegram-send.sh` which reads `routing.json`, splits the message into <=4096-char chunks, and sends each to Telegram via the Bot API
 
--   **"App not connected via long connection"**: Ensure `appId` and `appSecret` are correct, long connection mode is enabled in Feishu Developer Platform, and your network is stable.
--   **Cannot Receive Messages**: Verify app permissions, event subscriptions, and ensure the bot is added to groups or private chats.
--   **Message Sending Failed**: Check token permissions, recipient ID, and message format.
+**Inbound (Telegram → Cursor):**
+1. Extension polls Telegram for messages via `node-telegram-bot-api`
+2. Incoming messages are injected into the Cursor chat composer
+3. Shorthand: `1` = Continue, `2` = Stop, anything else = verbatim instruction
 
-## 6. Development Details
-
-### 6.1. Directory Layout
+### Directory Layout
 
 ```
 cursor-autopilot/
-├─ .autopilot.json   // Runtime state
 ├─ package.json
 ├─ src/
-│  ├ core/
-│  │   ├ dispatcher.ts      // Pub/sub for events
-│  │   ├ store.ts          // Reads & writes .autopilot.json
-│  │   ├ inject.ts         // Wrapper for Cursor chat injection
-│  │   └ watcher.ts        // Monitors .cursor/tmp/*.json for summaries
-│  ├ adapters/
-│  │   ├ email.ts
-│  │   ├ telegram.ts
-│  │   ├ feishu.ts         // Feishu adapter
-│  │   └ index.ts          // Adapter registry
-│  └ extension.ts          // Extension entry point
-└─ …
+│  ├─ core/
+│  │  ├─ store.ts        # Reads VS Code settings, manages routing.json + rule + script
+│  │  └─ inject.ts       # Injects text into Cursor chat composer
+│  ├─ adapters/
+│  │  ├─ telegram.ts     # Telegram inbound polling
+│  │  ├─ email.ts        # Email adapter (inbound stub)
+│  │  ├─ feishu.ts       # Feishu WebSocket inbound
+│  │  └─ index.ts        # Adapter interface and registry
+│  └─ extension.ts       # Extension entry point
+└─ ...
 ```
 
-### 6.2. Core Utilities
+## 6. Usage
 
--   `dispatcher.ts`: Simple publish-subscribe mechanism.
--   `store.ts`: Handles loading and saving `.autopilot.json`.
--   `inject.ts`: Sends text to Cursor chat.
--   `watcher.ts`: Watches for new chat summary files in `.cursor/tmp/`.
+1. **Start Chat**: Begin an AI chat session in Cursor.
+2. **Receive Messages**: Get the full AI response on Telegram (split into multiple messages if long).
+3. **Reply**: Type `1` to continue, `2` to stop, or any text as a custom instruction.
+4. **AI Continues**: Your reply is injected into Cursor and the AI acts on it.
 
-### 6.3. Adapters
+## 7. Troubleshooting
 
-Adapters provide the interface for sending and receiving messages from external platforms.
+### General
 
--   `email.ts`: Sends email summaries (polling for replies needs manual implementation).
--   `telegram.ts`: Integrates with Telegram Bot API for summaries and replies.
--   `feishu.ts`: Integrates with Feishu (Lark) API, supporting WebSocket long connection mode for simplified setup without public domain or encryption.
+- **Extension not active**: Restart Cursor. Check developer console (`F12`) for errors.
+- **Messages not sent**: Verify `autopilot.telegram.token` and `autopilot.telegram.chatId` in settings. Ensure `autopilot.enabled` is `true`.
+- **python3 not found**: The send script requires python3. Install it via your package manager.
 
-## 7. Conclusion
+### Telegram
 
-The Cursor Autopilot enhances your coding workflow by enabling remote guidance of your AI agent, improving efficiency and control. Enjoy remote programming!
+- **Replies from desktop Telegram not working**: This is due to OS-level Enter key behavior. Use mobile Telegram or ensure Cursor is in the foreground.
+- **Messages truncated**: The send script splits at 4096 characters. If chunks appear out of order, this may be a Telegram delivery timing issue — each chunk is prefixed with `[n/total]`.
 
+### Feishu
+
+- **"App not connected"**: Verify appId/appSecret, enable long connection mode in Feishu Developer Platform.
+- **Cannot receive messages**: Check bot permissions, event subscriptions, and that the bot is added to the relevant chat.
