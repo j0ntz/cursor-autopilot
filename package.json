@@ -1,10 +1,10 @@
 {
-  "name": "cursor-autopilot",
-  "publisher": "heyzgj",
+  "name": "cursor-autopilot-local",
+  "publisher": "local",
   "icon": "autopilot_icon.jpg",
-  "displayName": "Cursor Autopilot",
-  "description": "Cursor chat through Telegram/Feishu/Email for remote collaboration",
-  "version": "0.0.8",
+  "displayName": "Cursor Autopilot (Local Fork)",
+  "description": "Local fork — Cursor chat through Telegram/Feishu/Email for remote collaboration",
+  "version": "0.1.0",
   "engines": {
     "vscode": "^1.99.0"
   },

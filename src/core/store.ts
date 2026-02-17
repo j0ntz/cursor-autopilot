@@ -5,19 +5,6 @@ import * as vscode from 'vscode';
 
 // ── Types ──────────────────────────────────────────────────────────
 
-interface TelegramRoutingEntry {
-  token: string;
-  chatId: string;
-}
-
-interface RoutingEntry {
-  telegram?: TelegramRoutingEntry;
-}
-
-interface RoutingMap {
-  [folderName: string]: RoutingEntry;
-}
-
 export interface AutopilotConfig {
   enabled: boolean;
   adapters: string[];
@@ -43,8 +30,8 @@ export interface AutopilotConfig {
 
 const AUTOPILOT_DIR = path.join(os.homedir(), '.cursor-autopilot');
 const OUTBOX_DIR = path.join(AUTOPILOT_DIR, 'outbox');
-const ROUTING_PATH = path.join(AUTOPILOT_DIR, 'routing.json');
 const SEND_SCRIPT_PATH = path.join(AUTOPILOT_DIR, 'telegram-send.sh');
+const ENV_FILE_PATH = path.join(AUTOPILOT_DIR, 'env');
 const CURSOR_RULE_DIR = path.join(os.homedir(), '.cursor', 'rules');
 const CURSOR_RULE_PATH = path.join(CURSOR_RULE_DIR, 'after_each_chat.mdc');
 
@@ -65,6 +52,7 @@ alwaysApply: true
 <rule id="full-response">Send the complete response content, not an abbreviated summary.</rule>
 <rule id="no-confirmation">Do not ask for confirmation or print extra explanation.</rule>
 <rule id="script-sends">The companion script handles message splitting and Telegram API calls. Do not curl Telegram directly.</rule>
+<rule id="env-vars">Telegram credentials are injected as terminal environment variables by the extension. Do not hardcode tokens.</rule>
 </rules>
 
 <step id="1" name="Write response to outbox">
@@ -74,11 +62,11 @@ Write your full response for this turn to a timestamped file using the file Writ
 </step>
 
 <step id="2" name="Send via companion script">
-Run the send script with your workspace folder name and the file path from step 1:
+Run the send script with the file path from step 1:
 \`\`\`bash
-bash ~/.cursor-autopilot/telegram-send.sh "$(basename "$PWD")" "<path-from-step-1>"
+bash ~/.cursor-autopilot/telegram-send.sh "<path-from-step-1>"
 \`\`\`
-The script reads \`~/.cursor-autopilot/routing.json\`, splits the message into chunks that fit Telegram's 4096-character limit, and sends each sequentially.
+The script reads \`$AUTOPILOT_TG_TOKEN\` and \`$AUTOPILOT_TG_CHAT_ID\` from the terminal environment (set by the extension), splits the message into chunks that fit Telegram's 4096-character limit, and sends each sequentially.
 </step>
 `;
 
@@ -91,35 +79,34 @@ set -euo pipefail
 
 # telegram-send.sh — Split and send a message file to Telegram
 # Managed by Cursor Autopilot extension. Do not edit manually.
-# Usage: telegram-send.sh <workspace-folder-name> <message-file>
+# Usage: telegram-send.sh <message-file>
+#
+# Credentials come from terminal env vars (set by the extension via
+# environmentVariableCollection) or fall back to ~/.cursor-autopilot/env.
 
-WORKSPACE="\${1:?Usage: telegram-send.sh <workspace-name> <message-file>}"
-MSGFILE="\${2:?Usage: telegram-send.sh <workspace-name> <message-file>}"
-ROUTING="$HOME/.cursor-autopilot/routing.json"
+MSGFILE="\${1:?Usage: telegram-send.sh <message-file>}"
 
-[[ -f "$ROUTING" ]] || { echo "ERROR: $ROUTING not found" >&2; exit 1; }
+# Fall back to env file if terminal env vars are not set
+if [[ -z "\${AUTOPILOT_TG_TOKEN:-}" || -z "\${AUTOPILOT_TG_CHAT_ID:-}" ]]; then
+  ENV_FILE="$HOME/.cursor-autopilot/env"
+  if [[ -f "$ENV_FILE" ]]; then
+    source "$ENV_FILE"
+  fi
+fi
+
+[[ -n "\${AUTOPILOT_TG_TOKEN:-}" ]] || { echo "ERROR: AUTOPILOT_TG_TOKEN not set. Configure autopilot.telegram.token in VS Code settings and reload." >&2; exit 1; }
+[[ -n "\${AUTOPILOT_TG_CHAT_ID:-}" ]] || { echo "ERROR: AUTOPILOT_TG_CHAT_ID not set. Configure autopilot.telegram.chatId in VS Code settings and reload." >&2; exit 1; }
 [[ -f "$MSGFILE" ]] || { echo "ERROR: $MSGFILE not found" >&2; exit 1; }
 
-exec python3 - "$WORKSPACE" "$MSGFILE" "$ROUTING" << 'PYEOF'
+exec python3 - "$MSGFILE" "$AUTOPILOT_TG_TOKEN" "$AUTOPILOT_TG_CHAT_ID" << 'PYEOF'
 import json, subprocess, sys, time
 
 MAX_CHARS = 4096
 DELAY = 0.3
 
-workspace = sys.argv[1]
-msgfile = sys.argv[2]
-routingfile = sys.argv[3]
-
-with open(routingfile) as f:
-    routing = json.load(f)
-
-entry = routing.get(workspace, {}).get("telegram")
-if not entry:
-    print(f"ERROR: no telegram config for '{workspace}'", file=sys.stderr)
-    sys.exit(1)
-
-token = entry["token"]
-chat_id = entry["chatId"]
+msgfile = sys.argv[1]
+token = sys.argv[2]
+chat_id = sys.argv[3]
 
 with open(msgfile) as f:
     text = f.read().strip()
@@ -137,7 +124,6 @@ def split_message(text, limit):
         else:
             if buf:
                 chunks.append(buf)
-            # Handle oversized paragraphs by splitting at line boundaries
             if len(para) <= limit:
                 buf = para
             else:
@@ -188,64 +174,54 @@ print(f"sent={ok}/{total}")
 PYEOF
 `;
 
-// ── Routing file management ────────────────────────────────────────
-
-const readRoutingMap = (): RoutingMap => {
-  try {
-    if (fs.existsSync(ROUTING_PATH)) {
-      const raw = fs.readFileSync(ROUTING_PATH, 'utf8');
-      return JSON.parse(raw) as RoutingMap;
-    }
-  } catch (err: unknown) {
-    console.error('[Autopilot] Error reading routing.json:', err);
-  }
-  return {};
-};
-
-const writeRoutingMap = (map: RoutingMap): void => {
-  try {
-    if (!fs.existsSync(AUTOPILOT_DIR)) {
-      fs.mkdirSync(AUTOPILOT_DIR, { recursive: true, mode: 0o700 });
-    }
-    fs.writeFileSync(ROUTING_PATH, JSON.stringify(map, null, 2), { mode: 0o600 });
-    console.log('[Autopilot] Routing map updated at:', ROUTING_PATH);
-  } catch (err: unknown) {
-    console.error('[Autopilot] Error writing routing.json:', err);
-  }
-};
+// ── Terminal environment variable management ──────────────────────
 
 /**
- * Reads adapter credentials from VS Code settings for each workspace folder
- * and writes them to ~/.cursor-autopilot/routing.json keyed by folder name.
+ * Syncs Telegram credentials from VS Code settings into:
+ * 1. The integrated terminal environment (via EnvironmentVariableCollection)
+ * 2. A fallback env file (~/.cursor-autopilot/env) for shell sessions that
+ *    predate extension activation (e.g. long-running agent Shell sessions).
+ *
+ * Each Cursor window gets its own env vars — no shared files, no collisions
+ * for the environmentVariableCollection path. The env file is shared but
+ * written by the most recently activated window.
  */
-export const ensureRoutingEntry = (): void => {
-  const folders = vscode.workspace.workspaceFolders;
-  if (folders == null) {
-    return;
-  }
+export const syncEnvVars = (
+  envCollection: vscode.EnvironmentVariableCollection,
+): void => {
+  const config = vscode.workspace.getConfiguration('autopilot');
+  const token = config.get<string>('telegram.token') ?? '';
+  const chatId = config.get<string>('telegram.chatId') ?? '';
 
-  const map = readRoutingMap();
-  let changed = false;
+  if (token !== '' && chatId !== '') {
+    envCollection.replace('AUTOPILOT_TG_TOKEN', token);
+    envCollection.replace('AUTOPILOT_TG_CHAT_ID', chatId);
+    console.log('[Autopilot] Terminal env vars set for Telegram');
 
-  for (const folder of folders) {
-    const config = vscode.workspace.getConfiguration('autopilot', folder.uri);
-    const token = config.get<string>('telegram.token') ?? '';
-    const chatId = config.get<string>('telegram.chatId') ?? '';
-
-    const entry: RoutingEntry = {};
-    if (token !== '' && chatId !== '') {
-      entry.telegram = { token, chatId };
+    // Write fallback env file for sessions that predate extension activation
+    try {
+      if (!fs.existsSync(AUTOPILOT_DIR)) {
+        fs.mkdirSync(AUTOPILOT_DIR, { recursive: true, mode: 0o700 });
+      }
+      const envContent =
+        `export AUTOPILOT_TG_TOKEN='${token}'\n` +
+        `export AUTOPILOT_TG_CHAT_ID='${chatId}'\n`;
+      fs.writeFileSync(ENV_FILE_PATH, envContent, { mode: 0o600 });
+      console.log('[Autopilot] Fallback env file written to:', ENV_FILE_PATH);
+    } catch (err: unknown) {
+      console.error('[Autopilot] Error writing fallback env file:', err);
     }
-
-    const existing = map[folder.name];
-    if (JSON.stringify(existing) !== JSON.stringify(entry)) {
-      map[folder.name] = entry;
-      changed = true;
+  } else {
+    envCollection.delete('AUTOPILOT_TG_TOKEN');
+    envCollection.delete('AUTOPILOT_TG_CHAT_ID');
+    try {
+      if (fs.existsSync(ENV_FILE_PATH)) {
+        fs.unlinkSync(ENV_FILE_PATH);
+      }
+    } catch (err: unknown) {
+      console.error('[Autopilot] Error removing fallback env file:', err);
     }
-  }
-
-  if (changed) {
-    writeRoutingMap(map);
+    console.log('[Autopilot] Telegram credentials not configured, env vars cleared');
   }
 };
 
@@ -334,16 +310,18 @@ export const ensureCursorRule = (): boolean => {
 // ── Config loading ─────────────────────────────────────────────────
 
 /**
- * Loads configuration from VS Code settings, ensures routing.json and cursor
- * rule are up to date, and returns a config object compatible with the
- * adapter factory pattern.
+ * Loads configuration from VS Code settings, ensures managed files are
+ * up to date, syncs terminal env vars, and returns a config object
+ * compatible with the adapter factory pattern.
  */
-export const load = (): AutopilotConfig => {
+export const load = (
+  envCollection: vscode.EnvironmentVariableCollection,
+): AutopilotConfig => {
   console.log('[Autopilot] Loading configuration from VS Code settings...');
 
   ensureCursorRule();
   ensureSendScript();
-  ensureRoutingEntry();
+  syncEnvVars(envCollection);
 
   const config = vscode.workspace.getConfiguration('autopilot');
 

@@ -76,7 +76,7 @@ See the [Setup Guide](docs/SETUP_GUIDE.md) for Email and Feishu configuration.
 
 ## How It Works
 
-**Outbound (Cursor → Telegram):** At the end of each AI chat turn, the agent writes its full response to `~/.cursor-autopilot/outbox/` and runs a companion script (`telegram-send.sh`) that splits the message into 4096-character chunks and sends them to Telegram.
+**Outbound (Cursor → Telegram):** At the end of each AI chat turn, the agent writes its full response to `~/.cursor-autopilot/outbox/` and runs a companion script (`telegram-send.sh`) that splits the message into 4096-character chunks and sends them to Telegram. Credentials are injected as terminal environment variables (`$AUTOPILOT_TG_TOKEN`, `$AUTOPILOT_TG_CHAT_ID`) — each Cursor window gets its own isolated set, so different workspaces can use different bots with no collisions.
 
 **Inbound (Telegram → Cursor):** The extension polls Telegram for replies and injects them into the Cursor chat composer:
 - `1` = Continue
@@ -90,9 +90,10 @@ The extension manages these files in your home directory (never in the repo):
 | File | Purpose |
 | --- | --- |
 | `~/.cursor/rules/after_each_chat.mdc` | Cursor rule instructing the agent to send responses to Telegram |
-| `~/.cursor-autopilot/routing.json` | Maps workspace folder names to adapter credentials |
 | `~/.cursor-autopilot/telegram-send.sh` | Companion script for chunked message sending |
 | `~/.cursor-autopilot/outbox/` | Temporary message files (written by agent, read by script) |
+
+The extension also sets `AUTOPILOT_TG_TOKEN` and `AUTOPILOT_TG_CHAT_ID` environment variables in the integrated terminal for the current window.
 
 ## Testing
 

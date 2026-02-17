@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { exec } from 'child_process';
-import { load, ensureRoutingEntry } from './core/store';
+import { load, syncEnvVars } from './core/store';
 import { adapterMap } from './adapters';
 import type { Adapter } from './adapters';
 import { sendToChat } from './core/inject';
@@ -46,7 +46,11 @@ export function activate(ctx: vscode.ExtensionContext) {
 
     // ── Load config & initialize adapters ─────────────────────────
 
-    const store = load();
+    const envCollection = ctx.environmentVariableCollection;
+    envCollection.description = new vscode.MarkdownString(
+      'Autopilot Telegram credentials for outbound messages',
+    );
+    const store = load(envCollection);
     console.log('[Autopilot] Configuration loaded, enabled:', store.enabled);
 
     const actives: Adapter[] = [];
@@ -107,18 +111,11 @@ export function activate(ctx: vscode.ExtensionContext) {
 
     const configListener = vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('autopilot')) {
-        console.log('[Autopilot] Settings changed, updating routing.json...');
-        ensureRoutingEntry();
+        console.log('[Autopilot] Settings changed, syncing env vars...');
+        syncEnvVars(envCollection);
       }
     });
     ctx.subscriptions.push(configListener);
-
-    // React to workspace folder changes (multi-root add/remove)
-    const folderListener = vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      console.log('[Autopilot] Workspace folders changed, updating routing.json...');
-      ensureRoutingEntry();
-    });
-    ctx.subscriptions.push(folderListener);
 
     // ── Dispose adapters on deactivation ──────────────────────────
 
