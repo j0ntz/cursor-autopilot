@@ -1,9 +1,8 @@
 import * as vscode from 'vscode';
 import { exec } from 'child_process';
-import { load, syncEnvVars } from './core/store';
+import { load, syncEnvVars, ensureCursorRule } from './core/store';
 import { adapterMap } from './adapters';
 import type { Adapter } from './adapters';
-import { sendToChat } from './core/inject';
 
 const OPEN_COMMANDS   = ['composer.startComposerPrompt'];
 const FOCUS_COMMANDS  = ['aichat.newfollowupaction'];
@@ -55,65 +54,72 @@ export function activate(ctx: vscode.ExtensionContext) {
 
     const actives: Adapter[] = [];
 
-    const needsConfiguration = store.adapters.some((name: string) => {
-      if (name === 'telegram') {
-        return store.telegram.token === '' || store.telegram.chatId === '';
-      }
-      if (name === 'email') {
-        return store.email.user === '';
-      }
-      if (name === 'feishu') {
-        return store.feishu.appId === '';
-      }
-      return false;
-    });
+    if (store.enabled) {
+      const needsConfiguration = store.adapters.some((name: string) => {
+        if (name === 'telegram') {
+          return store.telegram.token === '' || store.telegram.chatId === '';
+        }
+        if (name === 'email') {
+          return store.email.user === '';
+        }
+        if (name === 'feishu') {
+          return store.feishu.appId === '';
+        }
+        return false;
+      });
 
-    if (needsConfiguration) {
-      vscode.window.showWarningMessage(
-        'Cursor Autopilot: Please configure your adapters in Settings (search "autopilot").',
-        'Open Settings'
-      ).then((selection) => {
-        if (selection === 'Open Settings') {
-          vscode.commands.executeCommand(
-            'workbench.action.openSettings',
-            'autopilot'
-          );
+      if (needsConfiguration) {
+        vscode.window.showWarningMessage(
+          'Cursor Autopilot: Please configure your adapters in Settings (search "autopilot").',
+          'Open Settings'
+        ).then((selection) => {
+          if (selection === 'Open Settings') {
+            vscode.commands.executeCommand(
+              'workbench.action.openSettings',
+              'autopilot'
+            );
+          }
+        });
+      }
+
+      // Initialize adapters for inbound message handling.
+      // Outbound is handled directly by the agent piping to telegram-send.py.
+      store.adapters.forEach((name: string) => {
+        const factory = adapterMap[name];
+        if (factory == null) {
+          vscode.window.showWarningMessage(`Unknown adapter: ${name}`);
+          return;
+        }
+        try {
+          const adapterConfig = (store[name] ?? {}) as Record<string, unknown>;
+          const adapter = factory(adapterConfig);
+          actives.push(adapter);
+          console.log(`[Autopilot] Adapter ${name} initialized (inbound polling)`);
+        } catch (err: unknown) {
+          console.error(`[Autopilot] Adapter ${name} init failed:`, err);
+          vscode.window.showErrorMessage(`Adapter ${name} init failed: ${err}`);
         }
       });
+
+      // Wire inbound replies to Cursor chat injection
+      actives.forEach(a => a.onReply(r => {
+        const resp = r.trim() === '1' ? 'Continue' : r.trim() === '2' ? 'Stop' : r;
+        injectWithFocus(resp).catch((err: unknown) => {
+          console.error('[Autopilot] Injection failed:', err);
+        });
+      }));
+    } else {
+      console.log('[Autopilot] Disabled — skipping adapter initialization');
     }
-
-    // Initialize adapters for inbound message handling.
-    // Outbound (summaries) is now handled directly by the agent via curl.
-    store.adapters.forEach((name: string) => {
-      const factory = adapterMap[name];
-      if (factory == null) {
-        vscode.window.showWarningMessage(`Unknown adapter: ${name}`);
-        return;
-      }
-      try {
-        const adapterConfig = (store[name] ?? {}) as Record<string, unknown>;
-        const adapter = factory(adapterConfig);
-        actives.push(adapter);
-        console.log(`[Autopilot] Adapter ${name} initialized (inbound polling)`);
-      } catch (err: unknown) {
-        console.error(`[Autopilot] Adapter ${name} init failed:`, err);
-        vscode.window.showErrorMessage(`Adapter ${name} init failed: ${err}`);
-      }
-    });
-
-    // Wire inbound replies to Cursor chat injection
-    actives.forEach(a => a.onReply(r => {
-      const resp = r.trim() === '1' ? 'Continue' : r.trim() === '2' ? 'Stop' : r;
-      injectWithFocus(resp).catch((err: unknown) => {
-        console.error('[Autopilot] Injection failed:', err);
-      });
-    }));
 
     // ── React to settings changes ─────────────────────────────────
 
     const configListener = vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('autopilot')) {
-        console.log('[Autopilot] Settings changed, syncing env vars...');
+        console.log('[Autopilot] Settings changed, re-syncing...');
+        const cfg = vscode.workspace.getConfiguration('autopilot');
+        const enabled = cfg.get<boolean>('enabled') ?? false;
+        ensureCursorRule(enabled);
         syncEnvVars(envCollection);
       }
     });
@@ -128,16 +134,18 @@ export function activate(ctx: vscode.ExtensionContext) {
             a.dispose();
           }
         });
+        // Disable the cursor rule so it won't fire without the extension
+        ensureCursorRule(false);
+        console.log('[Autopilot] Deactivated — cursor rule set to alwaysApply: false');
       }
     });
 
     // ── Status ────────────────────────────────────────────────────
 
-    const statusMessage = needsConfiguration
-      ? `Autopilot ${store.enabled ? 'ON' : 'OFF'} | adapters: ${store.adapters.join(',')} | Configuration needed`
-      : `Autopilot ${store.enabled ? 'ON' : 'OFF'} | adapters: ${store.adapters.join(',')} | Ready`;
-
-    vscode.window.showInformationMessage(statusMessage);
+    const status = store.enabled ? 'ON' : 'OFF';
+    vscode.window.showInformationMessage(
+      `Autopilot ${status} | adapters: ${store.adapters.join(',')}`,
+    );
     console.log('[Autopilot] Extension activation completed');
 
   } catch (error: unknown) {

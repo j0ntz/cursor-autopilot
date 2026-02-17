@@ -29,20 +29,19 @@ export interface AutopilotConfig {
 // ── Paths ──────────────────────────────────────────────────────────
 
 const AUTOPILOT_DIR = path.join(os.homedir(), '.cursor-autopilot');
-const OUTBOX_DIR = path.join(AUTOPILOT_DIR, 'outbox');
 const SEND_SCRIPT_PATH = path.join(AUTOPILOT_DIR, 'telegram-send.py');
 const ENV_FILE_PATH = path.join(AUTOPILOT_DIR, 'env');
 const CURSOR_RULE_DIR = path.join(os.homedir(), '.cursor', 'rules');
 const CURSOR_RULE_PATH = path.join(CURSOR_RULE_DIR, 'after_each_chat.mdc');
 
 // ── Cursor rule content ────────────────────────────────────────────
-// XML-structured per authoring conventions. The companion script at
-// ~/.cursor-autopilot/telegram-send.sh handles splitting, rate limiting,
-// and Telegram API calls. The agent only writes a file and invokes it.
+// XML-structured per authoring conventions. The companion Python script at
+// ~/.cursor-autopilot/telegram-send.py handles splitting, rate limiting,
+// and Telegram API calls. The agent pipes its response via stdin.
 
-const cursorRuleContent = `---
+const buildCursorRuleContent = (enabled: boolean): string => `---
 description: Send full chat response to Telegram at end of each turn
-alwaysApply: true
+alwaysApply: ${String(enabled)}
 ---
 
 <goal>Send the full response of every chat turn to Telegram via chunked messages.</goal>
@@ -67,8 +66,8 @@ The script reads stdin, splits the message into chunks that fit Telegram's 4096-
 `;
 
 // ── Companion send script ──────────────────────────────────────────
-// Bash wrapper delegating to python3 for JSON parsing, UTF-8 aware
-// splitting, and sequential sending with rate-limit delays.
+// Python script handling JSON parsing, UTF-8 aware splitting, and
+// sequential sending with rate-limit delays.
 
 const sendScriptContent = `#!/usr/bin/env python3
 """telegram-send.py — Read stdin and send to Telegram in chunks.
@@ -236,27 +235,23 @@ export const syncEnvVars = (
 // ── Send script management ─────────────────────────────────────────
 
 /**
- * Ensures ~/.cursor-autopilot/telegram-send.sh exists with current content.
- * Also ensures the outbox directory exists for message files.
+ * Ensures ~/.cursor-autopilot/telegram-send.py exists with current content.
  */
 export const ensureSendScript = (): boolean => {
   try {
     if (!fs.existsSync(AUTOPILOT_DIR)) {
       fs.mkdirSync(AUTOPILOT_DIR, { recursive: true, mode: 0o700 });
     }
-    if (!fs.existsSync(OUTBOX_DIR)) {
-      fs.mkdirSync(OUTBOX_DIR, { recursive: true, mode: 0o700 });
-    }
 
     let needsUpdate = false;
 
     if (!fs.existsSync(SEND_SCRIPT_PATH)) {
-      console.log('[Autopilot] Creating telegram-send.sh...');
+      console.log('[Autopilot] Creating telegram-send.py...');
       needsUpdate = true;
     } else {
       const existing = fs.readFileSync(SEND_SCRIPT_PATH, 'utf8');
       if (existing.trim() !== sendScriptContent.trim()) {
-        console.log('[Autopilot] Updating telegram-send.sh...');
+        console.log('[Autopilot] Updating telegram-send.py...');
         needsUpdate = true;
       }
     }
@@ -279,15 +274,18 @@ export const ensureSendScript = (): boolean => {
 
 /**
  * Ensures ~/.cursor/rules/after_each_chat.mdc exists with current content.
+ * The `enabled` parameter controls the `alwaysApply` frontmatter flag —
+ * when false the rule still exists on disk but Cursor will not apply it.
  * Returns true if the file was created or updated.
  */
-export const ensureCursorRule = (): boolean => {
+export const ensureCursorRule = (enabled: boolean): boolean => {
   try {
     if (!fs.existsSync(CURSOR_RULE_DIR)) {
       fs.mkdirSync(CURSOR_RULE_DIR, { recursive: true });
       console.log('[Autopilot] Created ~/.cursor/rules/ directory');
     }
 
+    const content = buildCursorRuleContent(enabled);
     let needsUpdate = false;
 
     if (!fs.existsSync(CURSOR_RULE_PATH)) {
@@ -295,15 +293,15 @@ export const ensureCursorRule = (): boolean => {
       needsUpdate = true;
     } else {
       const existingContent = fs.readFileSync(CURSOR_RULE_PATH, 'utf8');
-      if (existingContent.trim() !== cursorRuleContent.trim()) {
+      if (existingContent.trim() !== content.trim()) {
         console.log('[Autopilot] Updating ~/.cursor/rules/after_each_chat.mdc...');
         needsUpdate = true;
       }
     }
 
     if (needsUpdate) {
-      fs.writeFileSync(CURSOR_RULE_PATH, cursorRuleContent, { mode: 0o644 });
-      console.log('[Autopilot] Cursor rule written to:', CURSOR_RULE_PATH);
+      fs.writeFileSync(CURSOR_RULE_PATH, content, { mode: 0o644 });
+      console.log('[Autopilot] Cursor rule written (alwaysApply=%s):', enabled, CURSOR_RULE_PATH);
       return true;
     }
 
@@ -321,20 +319,25 @@ export const ensureCursorRule = (): boolean => {
  * Loads configuration from VS Code settings, ensures managed files are
  * up to date, syncs terminal env vars, and returns a config object
  * compatible with the adapter factory pattern.
+ *
+ * When `enabled` is false the cursor rule is written with
+ * `alwaysApply: false` and env vars / send script are still
+ * provisioned so the user can toggle on without a restart.
  */
 export const load = (
   envCollection: vscode.EnvironmentVariableCollection,
 ): AutopilotConfig => {
   console.log('[Autopilot] Loading configuration from VS Code settings...');
 
-  ensureCursorRule();
+  const config = vscode.workspace.getConfiguration('autopilot');
+  const enabled = config.get<boolean>('enabled') ?? false;
+
+  ensureCursorRule(enabled);
   ensureSendScript();
   syncEnvVars(envCollection);
 
-  const config = vscode.workspace.getConfiguration('autopilot');
-
   const result: AutopilotConfig = {
-    enabled: config.get<boolean>('enabled') ?? false,
+    enabled,
     adapters: config.get<string[]>('adapters') ?? ['telegram'],
     telegram: {
       token: config.get<string>('telegram.token') ?? '',
@@ -355,6 +358,6 @@ export const load = (
     },
   };
 
-  console.log('[Autopilot] Configuration loaded successfully');
+  console.log('[Autopilot] Configuration loaded (enabled=%s)', enabled);
   return result;
 };
