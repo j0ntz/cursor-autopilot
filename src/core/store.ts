@@ -30,7 +30,7 @@ export interface AutopilotConfig {
 
 const AUTOPILOT_DIR = path.join(os.homedir(), '.cursor-autopilot');
 const OUTBOX_DIR = path.join(AUTOPILOT_DIR, 'outbox');
-const SEND_SCRIPT_PATH = path.join(AUTOPILOT_DIR, 'telegram-send.sh');
+const SEND_SCRIPT_PATH = path.join(AUTOPILOT_DIR, 'telegram-send.py');
 const ENV_FILE_PATH = path.join(AUTOPILOT_DIR, 'env');
 const CURSOR_RULE_DIR = path.join(os.homedir(), '.cursor', 'rules');
 const CURSOR_RULE_PATH = path.join(CURSOR_RULE_DIR, 'after_each_chat.mdc');
@@ -51,22 +51,18 @@ alwaysApply: true
 <rule id="every-turn">Execute at the end of every chat turn without exception.</rule>
 <rule id="full-response">Send the complete response content, not an abbreviated summary.</rule>
 <rule id="no-confirmation">Do not ask for confirmation or print extra explanation.</rule>
-<rule id="script-sends">The companion script handles message splitting and Telegram API calls. Do not curl Telegram directly.</rule>
-<rule id="env-vars">Telegram credentials are injected as terminal environment variables by the extension. Do not hardcode tokens.</rule>
+<rule id="single-command">Send in a single Shell command. Do not write intermediate files, call date, or use multiple steps.</rule>
+<rule id="no-extra-args">The script takes NO arguments. Pipe text via stdin. Do NOT pass file paths, workspace names, or any arguments.</rule>
 </rules>
 
-<step id="1" name="Write response to outbox">
-Write your full response for this turn to a timestamped file using the file Write tool:
-- Path: \`~/.cursor-autopilot/outbox/{YYYYMMDD-HHmmss}.md\`
-- Content: the complete text you displayed to the user this turn
-</step>
-
-<step id="2" name="Send via companion script">
-Run the send script with the file path from step 1:
+<step id="1" name="Pipe response to send script">
+Pipe your full response to the send script via a heredoc in a single Shell command:
 \`\`\`bash
-bash ~/.cursor-autopilot/telegram-send.sh "<path-from-step-1>"
+python3 ~/.cursor-autopilot/telegram-send.py << 'ENDOFMSG'
+<your complete response here>
+ENDOFMSG
 \`\`\`
-The script reads \`$AUTOPILOT_TG_TOKEN\` and \`$AUTOPILOT_TG_CHAT_ID\` from the terminal environment (set by the extension), splits the message into chunks that fit Telegram's 4096-character limit, and sends each sequentially.
+The script reads stdin, splits the message into chunks that fit Telegram's 4096-character limit, and sends each sequentially. Credentials are resolved automatically. Do NOT write intermediate files, call date, or pass any arguments.
 </step>
 `;
 
@@ -74,43 +70,56 @@ The script reads \`$AUTOPILOT_TG_TOKEN\` and \`$AUTOPILOT_TG_CHAT_ID\` from the 
 // Bash wrapper delegating to python3 for JSON parsing, UTF-8 aware
 // splitting, and sequential sending with rate-limit delays.
 
-const sendScriptContent = `#!/usr/bin/env bash
-set -euo pipefail
+const sendScriptContent = `#!/usr/bin/env python3
+"""telegram-send.py — Read stdin and send to Telegram in chunks.
 
-# telegram-send.sh — Split and send a message file to Telegram
-# Managed by Cursor Autopilot extension. Do not edit manually.
-# Usage: telegram-send.sh <message-file>
-#
-# Credentials come from terminal env vars (set by the extension via
-# environmentVariableCollection) or fall back to ~/.cursor-autopilot/env.
+Managed by Cursor Autopilot extension. Do not edit manually.
 
-MSGFILE="\${1:?Usage: telegram-send.sh <message-file>}"
+Usage:
+    echo "hello" | python3 telegram-send.py
+    python3 telegram-send.py << 'EOF'
+    message content
+    EOF
 
-# Fall back to env file if terminal env vars are not set
-if [[ -z "\${AUTOPILOT_TG_TOKEN:-}" || -z "\${AUTOPILOT_TG_CHAT_ID:-}" ]]; then
-  ENV_FILE="$HOME/.cursor-autopilot/env"
-  if [[ -f "$ENV_FILE" ]]; then
-    source "$ENV_FILE"
-  fi
-fi
+Credentials come from env vars AUTOPILOT_TG_TOKEN / AUTOPILOT_TG_CHAT_ID,
+or fall back to ~/.cursor-autopilot/env.
+"""
 
-[[ -n "\${AUTOPILOT_TG_TOKEN:-}" ]] || { echo "ERROR: AUTOPILOT_TG_TOKEN not set. Configure autopilot.telegram.token in VS Code settings and reload." >&2; exit 1; }
-[[ -n "\${AUTOPILOT_TG_CHAT_ID:-}" ]] || { echo "ERROR: AUTOPILOT_TG_CHAT_ID not set. Configure autopilot.telegram.chatId in VS Code settings and reload." >&2; exit 1; }
-[[ -f "$MSGFILE" ]] || { echo "ERROR: $MSGFILE not found" >&2; exit 1; }
-
-exec python3 - "$MSGFILE" "$AUTOPILOT_TG_TOKEN" "$AUTOPILOT_TG_CHAT_ID" << 'PYEOF'
-import json, subprocess, sys, time
+import json, os, subprocess, sys, time
 
 MAX_CHARS = 4096
 DELAY = 0.3
 
-msgfile = sys.argv[1]
-token = sys.argv[2]
-chat_id = sys.argv[3]
+def load_env_file():
+    env_file = os.path.expanduser("~/.cursor-autopilot/env")
+    if not os.path.exists(env_file):
+        return
+    with open(env_file) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:]
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            os.environ[key.strip()] = val.strip().strip("'").strip('"')
 
-with open(msgfile) as f:
-    text = f.read().strip()
+token = os.environ.get("AUTOPILOT_TG_TOKEN", "")
+chat_id = os.environ.get("AUTOPILOT_TG_CHAT_ID", "")
 
+if not token or not chat_id:
+    load_env_file()
+    token = os.environ.get("AUTOPILOT_TG_TOKEN", "")
+    chat_id = os.environ.get("AUTOPILOT_TG_CHAT_ID", "")
+
+if not token:
+    print("ERROR: AUTOPILOT_TG_TOKEN not set.", file=sys.stderr)
+    sys.exit(1)
+if not chat_id:
+    print("ERROR: AUTOPILOT_TG_CHAT_ID not set.", file=sys.stderr)
+    sys.exit(1)
+
+text = sys.stdin.read().strip()
 if not text:
     sys.exit(0)
 
@@ -171,7 +180,6 @@ for i, chunk in enumerate(chunks):
         time.sleep(DELAY)
 
 print(f"sent={ok}/{total}")
-PYEOF
 `;
 
 // ── Terminal environment variable management ──────────────────────

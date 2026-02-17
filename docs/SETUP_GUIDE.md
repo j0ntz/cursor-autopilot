@@ -97,16 +97,15 @@ All in the user home directory (never in the repo):
 | File | Purpose |
 | --- | --- |
 | `~/.cursor/rules/after_each_chat.mdc` | Cursor rule for end-of-turn Telegram sends |
-| `~/.cursor-autopilot/telegram-send.sh` | Companion script: splits messages, sends to Telegram |
-| `~/.cursor-autopilot/outbox/` | Temporary message files |
+| `~/.cursor-autopilot/telegram-send.py` | Companion script: reads stdin, splits messages, sends to Telegram |
 
 The extension also injects `AUTOPILOT_TG_TOKEN` and `AUTOPILOT_TG_CHAT_ID` into the integrated terminal environment. Each Cursor window gets its own env vars, so different workspaces can use different Telegram bots without collisions.
 
 ### Message Flow
 
 **Outbound (Cursor → Telegram):**
-1. AI agent writes its full response to `~/.cursor-autopilot/outbox/{timestamp}.md`
-2. Agent runs `telegram-send.sh` which reads `$AUTOPILOT_TG_TOKEN` and `$AUTOPILOT_TG_CHAT_ID` from the terminal environment, splits the message into <=4096-char chunks, and sends each to Telegram via the Bot API
+1. AI agent pipes its full response directly to `telegram-send.py` via stdin in a single command
+2. The script reads `$AUTOPILOT_TG_TOKEN` and `$AUTOPILOT_TG_CHAT_ID` from the terminal environment, splits the message into <=4096-char chunks, and sends each to Telegram via the Bot API
 
 **Inbound (Telegram → Cursor):**
 1. Extension polls Telegram for messages via `node-telegram-bot-api`
