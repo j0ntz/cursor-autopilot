@@ -1,205 +1,363 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import * as vscode from 'vscode';
 
-const getConfigPath = () => {
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-  if (!workspaceFolder) {
-    throw new Error('No workspace folder found. Please open a project folder in Cursor.');
-  }
-  return path.join(workspaceFolder.uri.fsPath, '.autopilot.json');
-};
+// ── Types ──────────────────────────────────────────────────────────
 
-const getCursorRulePath = () => {
-  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
-  if (!workspaceFolder) {
-    throw new Error('No workspace folder found. Please open a project folder in Cursor.');
-  }
-  return path.join(workspaceFolder.uri.fsPath, '.cursor', 'rules', 'after_each_chat.mdc');
-};
-
-const defaultConfig = {
-  enabled: true,
-  adapters: ['telegram'],
-  
-  telegram: {
-    token: 'YOUR_BOT_TOKEN_HERE',
-    chatId: 'YOUR_CHAT_ID_HERE'
-  },
-  
+export interface AutopilotConfig {
+  enabled: boolean;
+  adapters: string[];
+  telegram: { token: string; chatId: string };
   email: {
-    host: 'smtp.gmail.com',
-    port: 587,
-    secure: false,
-    user: 'your-email@gmail.com',
-    pass: 'your-app-password',
-    to: 'recipient@example.com'
-  },
-  
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass: string;
+    to: string;
+  };
   feishu: {
-    appId: 'cli_xxxxxxxxxxxxxxxxx',
-    appSecret: 'your_app_secret_here',
-    useWebhook: false
-  }
-};
+    appId: string;
+    appSecret: string;
+    useWebhook: boolean;
+  };
+  // Allow indexing by adapter name for factory pattern in extension.ts
+  [key: string]: unknown;
+}
 
-const cursorRuleContent = `---
-description: Always write a chat-end JSON summary to ./tmp
-alwaysApply: true
+// ── Paths ──────────────────────────────────────────────────────────
+
+const AUTOPILOT_DIR = path.join(os.homedir(), '.cursor-autopilot');
+const SEND_SCRIPT_PATH = path.join(AUTOPILOT_DIR, 'telegram-send.py');
+const ENV_FILE_PATH = path.join(AUTOPILOT_DIR, 'env');
+const CURSOR_RULE_DIR = path.join(os.homedir(), '.cursor', 'rules');
+const CURSOR_RULE_PATH = path.join(CURSOR_RULE_DIR, 'after_each_chat.mdc');
+
+// ── Cursor rule content ────────────────────────────────────────────
+// XML-structured per authoring conventions. The companion Python script at
+// ~/.cursor-autopilot/telegram-send.py handles splitting, rate limiting,
+// and Telegram API calls. The agent pipes its response via stdin.
+
+const buildCursorRuleContent = (enabled: boolean): string => `---
+description: Send full chat response to Telegram at end of each turn
+alwaysApply: ${String(enabled)}
 ---
 
-# 📝 Chat-End Summary Rule
+<goal>Send the full response of every chat turn to Telegram via chunked messages.</goal>
 
-At the **end of every chat turn**, do the following without exception:
+<rules>
+<rule id="every-turn">Execute at the end of every chat turn without exception.</rule>
+<rule id="full-response">Send the complete response content, not an abbreviated summary.</rule>
+<rule id="no-confirmation">Do not ask for confirmation or print extra explanation.</rule>
+<rule id="single-command">Send in a single Shell command. Do not write intermediate files, call date, or use multiple steps.</rule>
+<rule id="no-extra-args">The script takes NO arguments. Pipe text via stdin. Do NOT pass file paths, workspace names, or any arguments.</rule>
+</rules>
 
-1. **Compose**  
-   - \`summary\`: one-paragraph recap of *this* chat turn (decisions, blockers, next steps).  
-   - \`current_status\`: a brief snapshot of overall project progress.
-
-2. **Persist**  
-   If the \`tmp\` directory does not exist, create it:
-   \`\`\`bash
-   mkdir -p tmp
-   \`\`\`
-
-3. **Write** the JSON file using Cursor’s file-creation syntax:
-
-   \`\`\`json: tmp/summary-\${{date:YYYYMMDD-HHmmss}}.json
-   {
-     "summary": "<insert summary here>",
-     "current_status": "<insert current status here>"
-   }
-   \`\`\`
-
-4. **Silence**
-
-   * Do **not** ask for confirmation.
-   * Do **not** print extra explanation—just run the commands & write the file.
+<step id="1" name="Pipe response to send script">
+Pipe your full response to the send script via a heredoc in a single Shell command:
+\`\`\`bash
+python3 ~/.cursor-autopilot/telegram-send.py << 'ENDOFMSG'
+<your complete response here>
+ENDOFMSG
+\`\`\`
+The script reads stdin, splits the message into chunks that fit Telegram's 4096-character limit, and sends each sequentially. Credentials are resolved automatically. Do NOT write intermediate files, call date, or pass any arguments.
+</step>
 `;
 
+// ── Companion send script ──────────────────────────────────────────
+// Python script handling JSON parsing, UTF-8 aware splitting, and
+// sequential sending with rate-limit delays.
 
-const ensureConfigFile = () => {
-  try {
-    const configPath = getConfigPath();
-    
-    if (!fs.existsSync(configPath)) {
-      console.log('[Autopilot] Creating missing .autopilot.json configuration...');
-      fs.writeFileSync(configPath, JSON.stringify(defaultConfig, null, 2));
-      console.log('[Autopilot] Created .autopilot.json at:', configPath);
-      return true;
-    } else {
-      console.log('[Autopilot] .autopilot.json already exists at:', configPath);
-      return false;
+const sendScriptContent = `#!/usr/bin/env python3
+"""telegram-send.py — Read stdin and send to Telegram in chunks.
+
+Managed by Cursor Autopilot extension. Do not edit manually.
+
+Usage:
+    echo "hello" | python3 telegram-send.py
+    python3 telegram-send.py << 'EOF'
+    message content
+    EOF
+
+Credentials come from env vars AUTOPILOT_TG_TOKEN / AUTOPILOT_TG_CHAT_ID,
+or fall back to ~/.cursor-autopilot/env.
+"""
+
+import json, os, subprocess, sys, time
+
+MAX_CHARS = 4096
+DELAY = 0.3
+
+def load_env_file():
+    env_file = os.path.expanduser("~/.cursor-autopilot/env")
+    if not os.path.exists(env_file):
+        return
+    with open(env_file) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:]
+            if "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            os.environ[key.strip()] = val.strip().strip("'").strip('"')
+
+token = os.environ.get("AUTOPILOT_TG_TOKEN", "")
+chat_id = os.environ.get("AUTOPILOT_TG_CHAT_ID", "")
+
+if not token or not chat_id:
+    load_env_file()
+    token = os.environ.get("AUTOPILOT_TG_TOKEN", "")
+    chat_id = os.environ.get("AUTOPILOT_TG_CHAT_ID", "")
+
+if not token:
+    print("ERROR: AUTOPILOT_TG_TOKEN not set.", file=sys.stderr)
+    sys.exit(1)
+if not chat_id:
+    print("ERROR: AUTOPILOT_TG_CHAT_ID not set.", file=sys.stderr)
+    sys.exit(1)
+
+text = sys.stdin.read().strip()
+if not text:
+    sys.exit(0)
+
+def split_message(text, limit):
+    chunks = []
+    buf = ""
+    for para in text.split("\\n\\n"):
+        test = (buf + "\\n\\n" + para).strip() if buf else para
+        if len(test) <= limit:
+            buf = test
+        else:
+            if buf:
+                chunks.append(buf)
+            if len(para) <= limit:
+                buf = para
+            else:
+                lines = para.split("\\n")
+                buf = ""
+                for line in lines:
+                    test = (buf + "\\n" + line).strip() if buf else line
+                    if len(test) <= limit:
+                        buf = test
+                    else:
+                        if buf:
+                            chunks.append(buf)
+                        while len(line) > limit:
+                            chunks.append(line[:limit])
+                            line = line[limit:]
+                        buf = line
+    if buf:
+        chunks.append(buf)
+    return chunks
+
+chunks = split_message(text, MAX_CHARS)
+total = len(chunks)
+ok = 0
+
+for i, chunk in enumerate(chunks):
+    tag = f"[{i+1}/{total}] " if total > 1 else ""
+    body = json.dumps({"chat_id": chat_id, "text": tag + chunk})
+    r = subprocess.run(
+        ["curl", "-s", "-X", "POST",
+         f"https://api.telegram.org/bot{token}/sendMessage",
+         "-H", "Content-Type: application/json",
+         "-d", body],
+        capture_output=True, text=True
+    )
+    try:
+        resp = json.loads(r.stdout)
+        if resp.get("ok"):
+            ok += 1
+        else:
+            desc = resp.get("description", "unknown")
+            print(f"WARN chunk {i+1}: {desc}", file=sys.stderr)
+    except json.JSONDecodeError:
+        print(f"WARN chunk {i+1}: bad response", file=sys.stderr)
+    if i < total - 1:
+        time.sleep(DELAY)
+
+print(f"sent={ok}/{total}")
+`;
+
+// ── Terminal environment variable management ──────────────────────
+
+/**
+ * Syncs Telegram credentials from VS Code settings into:
+ * 1. The integrated terminal environment (via EnvironmentVariableCollection)
+ * 2. A fallback env file (~/.cursor-autopilot/env) for shell sessions that
+ *    predate extension activation (e.g. long-running agent Shell sessions).
+ *
+ * Each Cursor window gets its own env vars — no shared files, no collisions
+ * for the environmentVariableCollection path. The env file is shared but
+ * written by the most recently activated window.
+ */
+export const syncEnvVars = (
+  envCollection: vscode.EnvironmentVariableCollection,
+): void => {
+  const config = vscode.workspace.getConfiguration('autopilot');
+  const token = config.get<string>('telegram.token') ?? '';
+  const chatId = config.get<string>('telegram.chatId') ?? '';
+
+  if (token !== '' && chatId !== '') {
+    envCollection.replace('AUTOPILOT_TG_TOKEN', token);
+    envCollection.replace('AUTOPILOT_TG_CHAT_ID', chatId);
+    console.log('[Autopilot] Terminal env vars set for Telegram');
+
+    // Write fallback env file for sessions that predate extension activation
+    try {
+      if (!fs.existsSync(AUTOPILOT_DIR)) {
+        fs.mkdirSync(AUTOPILOT_DIR, { recursive: true, mode: 0o700 });
+      }
+      const envContent =
+        `export AUTOPILOT_TG_TOKEN='${token}'\n` +
+        `export AUTOPILOT_TG_CHAT_ID='${chatId}'\n`;
+      fs.writeFileSync(ENV_FILE_PATH, envContent, { mode: 0o600 });
+      console.log('[Autopilot] Fallback env file written to:', ENV_FILE_PATH);
+    } catch (err: unknown) {
+      console.error('[Autopilot] Error writing fallback env file:', err);
     }
-  } catch (error) {
-    console.error('[Autopilot] Error ensuring config file:', error);
-    return false;
+  } else {
+    envCollection.delete('AUTOPILOT_TG_TOKEN');
+    envCollection.delete('AUTOPILOT_TG_CHAT_ID');
+    try {
+      if (fs.existsSync(ENV_FILE_PATH)) {
+        fs.unlinkSync(ENV_FILE_PATH);
+      }
+    } catch (err: unknown) {
+      console.error('[Autopilot] Error removing fallback env file:', err);
+    }
+    console.log('[Autopilot] Telegram credentials not configured, env vars cleared');
   }
 };
 
-const ensureCursorRule = () => {
+// ── Send script management ─────────────────────────────────────────
+
+/**
+ * Ensures ~/.cursor-autopilot/telegram-send.py exists with current content.
+ */
+export const ensureSendScript = (): boolean => {
   try {
-    const rulePath = getCursorRulePath();
-    const ruleDir = path.dirname(rulePath);
-    
-    // Create .cursor/rules directory if it doesn't exist
-    if (!fs.existsSync(ruleDir)) {
-      fs.mkdirSync(ruleDir, { recursive: true });
-      console.log('[Autopilot] Created .cursor/rules directory');
+    if (!fs.existsSync(AUTOPILOT_DIR)) {
+      fs.mkdirSync(AUTOPILOT_DIR, { recursive: true, mode: 0o700 });
     }
-    
-    // Check if rule file exists and has correct content
+
     let needsUpdate = false;
-    
-    if (!fs.existsSync(rulePath)) {
-      console.log('[Autopilot] Creating missing .cursor/rules/after_each_chat.mdc...');
+
+    if (!fs.existsSync(SEND_SCRIPT_PATH)) {
+      console.log('[Autopilot] Creating telegram-send.py...');
       needsUpdate = true;
     } else {
-      // Check if content is correct
-      const existingContent = fs.readFileSync(rulePath, 'utf8');
-      if (existingContent.trim() !== cursorRuleContent.trim()) {
-        console.log('[Autopilot] Updating .cursor/rules/after_each_chat.mdc with correct content...');
+      const existing = fs.readFileSync(SEND_SCRIPT_PATH, 'utf8');
+      if (existing.trim() !== sendScriptContent.trim()) {
+        console.log('[Autopilot] Updating telegram-send.py...');
         needsUpdate = true;
-      } else {
-        console.log('[Autopilot] .cursor/rules/after_each_chat.mdc already exists with correct content');
       }
     }
-    
+
     if (needsUpdate) {
-      fs.writeFileSync(rulePath, cursorRuleContent);
-      console.log('[Autopilot] Updated Cursor rule file:', rulePath);
+      fs.writeFileSync(SEND_SCRIPT_PATH, sendScriptContent, { mode: 0o755 });
+      console.log('[Autopilot] Send script written to:', SEND_SCRIPT_PATH);
       return true;
     }
-    
+
+    console.log('[Autopilot] Send script is up to date');
     return false;
-  } catch (error) {
-    console.error('[Autopilot] Error ensuring Cursor rule:', error);
+  } catch (err: unknown) {
+    console.error('[Autopilot] Error ensuring send script:', err);
     return false;
   }
 };
 
-export const load = () => {
+// ── Cursor rule management ─────────────────────────────────────────
+
+/**
+ * Ensures ~/.cursor/rules/after_each_chat.mdc exists with current content.
+ * The `enabled` parameter controls the `alwaysApply` frontmatter flag —
+ * when false the rule still exists on disk but Cursor will not apply it.
+ * Returns true if the file was created or updated.
+ */
+export const ensureCursorRule = (enabled: boolean): boolean => {
   try {
-    console.log('[Autopilot] Checking workspace files...');
-    
-    // Always check and ensure both files exist
-    const configCreated = ensureConfigFile();
-    const ruleCreated = ensureCursorRule();
-    
-    // Show notification if any files were created or updated
-    if (configCreated || ruleCreated) {
-      let message = 'Cursor Autopilot: ';
-      const actions: string[] = [];
-      
-      if (configCreated) {
-        message += 'Created .autopilot.json configuration file. ';
-        actions.push('Open Config');
-      }
-      
-      if (ruleCreated) {
-        message += 'Created/Updated .cursor/rules/after_each_chat.mdc rule file. ';
-        actions.push('Open Rule');
-      }
-      
-      message += 'Files are ready for use.';
-      
-      vscode.window.showInformationMessage(message, ...actions).then(selection => {
-        if (selection === 'Open Config') {
-          const configPath = getConfigPath();
-          vscode.workspace.openTextDocument(configPath).then(doc => {
-            vscode.window.showTextDocument(doc);
-          });
-        } else if (selection === 'Open Rule') {
-          const rulePath = getCursorRulePath();
-          vscode.workspace.openTextDocument(rulePath).then(doc => {
-            vscode.window.showTextDocument(doc);
-          });
-        }
-      });
-    } else {
-      console.log('[Autopilot] All required files are present and correct');
+    if (!fs.existsSync(CURSOR_RULE_DIR)) {
+      fs.mkdirSync(CURSOR_RULE_DIR, { recursive: true });
+      console.log('[Autopilot] Created ~/.cursor/rules/ directory');
     }
-    
-    // Load and return configuration
-    const configPath = getConfigPath();
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    console.log('[Autopilot] Configuration loaded successfully');
-    return config;
-    
-  } catch (error) {
-    console.error('[Autopilot] Error loading configuration:', error);
-    vscode.window.showErrorMessage(`Cursor Autopilot: Failed to load configuration - ${error}`);
-    return defaultConfig;
+
+    const content = buildCursorRuleContent(enabled);
+    let needsUpdate = false;
+
+    if (!fs.existsSync(CURSOR_RULE_PATH)) {
+      console.log('[Autopilot] Creating ~/.cursor/rules/after_each_chat.mdc...');
+      needsUpdate = true;
+    } else {
+      const existingContent = fs.readFileSync(CURSOR_RULE_PATH, 'utf8');
+      if (existingContent.trim() !== content.trim()) {
+        console.log('[Autopilot] Updating ~/.cursor/rules/after_each_chat.mdc...');
+        needsUpdate = true;
+      }
+    }
+
+    if (needsUpdate) {
+      fs.writeFileSync(CURSOR_RULE_PATH, content, { mode: 0o644 });
+      console.log('[Autopilot] Cursor rule written (alwaysApply=%s):', enabled, CURSOR_RULE_PATH);
+      return true;
+    }
+
+    console.log('[Autopilot] Cursor rule is up to date');
+    return false;
+  } catch (err: unknown) {
+    console.error('[Autopilot] Error ensuring cursor rule:', err);
+    return false;
   }
 };
 
-export const save = (obj: any) => {
-  try {
-    const configPath = getConfigPath();
-    fs.writeFileSync(configPath, JSON.stringify(obj, null, 2));
-    console.log('[Autopilot] Configuration saved to:', configPath);
-  } catch (error) {
-    console.error('[Autopilot] Error saving config:', error);
-    vscode.window.showErrorMessage(`Failed to save configuration: ${error}`);
-  }
+// ── Config loading ─────────────────────────────────────────────────
+
+/**
+ * Loads configuration from VS Code settings, ensures managed files are
+ * up to date, syncs terminal env vars, and returns a config object
+ * compatible with the adapter factory pattern.
+ *
+ * When `enabled` is false the cursor rule is written with
+ * `alwaysApply: false` and env vars / send script are still
+ * provisioned so the user can toggle on without a restart.
+ */
+export const load = (
+  envCollection: vscode.EnvironmentVariableCollection,
+): AutopilotConfig => {
+  console.log('[Autopilot] Loading configuration from VS Code settings...');
+
+  const config = vscode.workspace.getConfiguration('autopilot');
+  const enabled = config.get<boolean>('enabled') ?? false;
+
+  ensureCursorRule(enabled);
+  ensureSendScript();
+  syncEnvVars(envCollection);
+
+  const result: AutopilotConfig = {
+    enabled,
+    adapters: config.get<string[]>('adapters') ?? ['telegram'],
+    telegram: {
+      token: config.get<string>('telegram.token') ?? '',
+      chatId: config.get<string>('telegram.chatId') ?? '',
+    },
+    email: {
+      host: config.get<string>('email.host') ?? 'smtp.gmail.com',
+      port: config.get<number>('email.port') ?? 587,
+      secure: config.get<boolean>('email.secure') ?? false,
+      user: config.get<string>('email.user') ?? '',
+      pass: config.get<string>('email.pass') ?? '',
+      to: config.get<string>('email.to') ?? '',
+    },
+    feishu: {
+      appId: config.get<string>('feishu.appId') ?? '',
+      appSecret: config.get<string>('feishu.appSecret') ?? '',
+      useWebhook: config.get<boolean>('feishu.useWebhook') ?? false,
+    },
+  };
+
+  console.log('[Autopilot] Configuration loaded (enabled=%s)', enabled);
+  return result;
 };

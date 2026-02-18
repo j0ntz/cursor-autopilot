@@ -1,10 +1,10 @@
 {
-  "name": "cursor-autopilot",
-  "publisher": "heyzgj",
+  "name": "cursor-autopilot-local",
+  "publisher": "local",
   "icon": "autopilot_icon.jpg",
-  "displayName": "Cursor Autopilot",
-  "description": "Cursor chat through Telegram/Feishu/Email for remote collaboration",
-  "version": "0.0.8",
+  "displayName": "Cursor Autopilot (Local Fork)",
+  "description": "Local fork — Cursor chat through Telegram/Feishu/Email for remote collaboration",
+  "version": "0.1.0",
   "engines": {
     "vscode": "^1.99.0"
   },
@@ -13,13 +13,13 @@
     "Chat"
   ],
   "Issues": {
-    "url": "https://github.com/heyzgj/cursor-auto-send/issues"
+    "url": "https://github.com/j0ntz/cursor-autopilot/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/heyzgj/cursor-auto-send.git"
+    "url": "https://github.com/j0ntz/cursor-autopilot.git"
   },
-  "homepage": "https://github.com/heyzgj/cursor-auto-send",
+  "homepage": "https://github.com/j0ntz/cursor-autopilot",
   "keywords": [
     "cursor",
     "ai",
@@ -31,8 +31,7 @@
   "activationEvents": [
     "onStartupFinished",
     "onCommand:cursorInject.send",
-    "onCommand:autopilot.test",
-    "onWorkspaceContainsFiles:**/*"
+    "onCommand:autopilot.test"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -59,32 +58,66 @@
           "default": [
             "telegram"
           ],
-          "description": "Active adapters (email, telegram)"
+          "items": {
+            "type": "string",
+            "enum": ["telegram", "email", "feishu"]
+          },
+          "description": "Active adapters for inbound message polling"
+        },
+        "autopilot.telegram.token": {
+          "type": "string",
+          "default": "",
+          "description": "Telegram bot token (from @BotFather)"
+        },
+        "autopilot.telegram.chatId": {
+          "type": "string",
+          "default": "",
+          "description": "Telegram chat ID to send/receive messages"
         },
         "autopilot.email.host": {
           "type": "string",
           "default": "smtp.gmail.com",
-          "description": "SMTP host"
+          "description": "SMTP host for email adapter"
+        },
+        "autopilot.email.port": {
+          "type": "number",
+          "default": 587,
+          "description": "SMTP port (587 for STARTTLS, 465 for SSL)"
+        },
+        "autopilot.email.secure": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use SSL/TLS (true for port 465, false for STARTTLS on 587)"
         },
         "autopilot.email.user": {
           "type": "string",
-          "description": "Email address"
+          "default": "",
+          "description": "Email address for SMTP authentication"
         },
         "autopilot.email.pass": {
           "type": "string",
-          "description": "Email password or app password"
+          "default": "",
+          "description": "Email password or app-specific password"
         },
         "autopilot.email.to": {
           "type": "string",
+          "default": "",
           "description": "Recipient email address"
         },
-        "autopilot.telegram.token": {
+        "autopilot.feishu.appId": {
           "type": "string",
-          "description": "Telegram bot token"
+          "default": "",
+          "description": "Feishu/Lark app ID"
         },
-        "autopilot.telegram.chatId": {
+        "autopilot.feishu.appSecret": {
           "type": "string",
-          "description": "Telegram chat ID"
+          "default": "",
+          "description": "Feishu/Lark app secret"
+        },
+        "autopilot.feishu.useWebhook": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use webhook mode instead of WebSocket for Feishu"
         }
       }
     }

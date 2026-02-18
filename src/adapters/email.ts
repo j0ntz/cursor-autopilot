@@ -67,35 +67,6 @@ export default function Email(cfg: any): Adapter {
   let replyHandler: (r: string) => void = () => {};
 
   return {
-    /** send() returns void → async + await */
-    async send(s) {
-      try {
-        console.log('[EmailAdapter] Attempting to send email...');
-        
-        const result = await smtp.sendMail({
-          from: cfg.user,
-          to:   cfg.to,
-          subject: '[Cursor] Summary',
-          text: `${s.summary}\nCurrent Status\n${s.current_status}\n\nReply 1=continue or type any instruction to continue building`
-        });
-        
-        console.log('[EmailAdapter] Email sent successfully, messageId:', result.messageId);
-      } catch (error: any) {
-        console.error('[EmailAdapter] Send failed:', error.message);
-        
-        // Provide specific error handling
-        if ((error as any).code === 'ETIMEDOUT') {
-          console.error('[EmailAdapter] Connection timeout - email may not be sent');
-        } else if ((error as any).code === 'EAUTH') {
-          console.error('[EmailAdapter] Authentication failed - check username/password');
-        } else if ((error as any).code === 'ECONNREFUSED') {
-          console.error('[EmailAdapter] Connection refused - check host/port settings');
-        }
-        
-        // Don't throw error to prevent extension from crashing
-        console.error('[EmailAdapter] Email sending failed, but continuing...');
-      }
-    },
-    onReply: h => replyHandler = h            // TODO: Poll IMAP
+    onReply: h => replyHandler = h,            // TODO: Poll IMAP
   };
 }
