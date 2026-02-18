@@ -20,7 +20,7 @@ Search for **Cursor Autopilot** in the Extensions panel (`Ctrl/Cmd+Shift+X`) and
 ### Manual
 
 ```bash
-git clone https://github.com/heyzgj/cursor-autopilot
+git clone https://github.com/j0ntz/cursor-autopilot
 cd cursor-autopilot
 npm install
 npm run compile

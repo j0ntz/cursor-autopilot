@@ -13,13 +13,13 @@
     "Chat"
   ],
   "Issues": {
-    "url": "https://github.com/heyzgj/cursor-auto-send/issues"
+    "url": "https://github.com/j0ntz/cursor-autopilot/issues"
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/heyzgj/cursor-auto-send.git"
+    "url": "https://github.com/j0ntz/cursor-autopilot.git"
   },
-  "homepage": "https://github.com/heyzgj/cursor-auto-send",
+  "homepage": "https://github.com/j0ntz/cursor-autopilot",
   "keywords": [
     "cursor",
     "ai",
